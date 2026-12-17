@@ -114,7 +114,7 @@ class DiffusionWorker:
         os.environ["WORLD_SIZE"] = str(world_size)
 
         # Setup device
-        self.device = current_omni_platform.get_torch_device(rank)
+        self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
         # Create vllm_config for parallel configuration. Pass explicit device_config
@@ -154,7 +154,7 @@ class DiffusionWorker:
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
         ):
-            init_distributed_environment(world_size=world_size, rank=rank)
+            init_distributed_environment(world_size=world_size, rank=rank, local_rank=self.local_rank)
             logger.info(f"Worker {self.rank}: Initialized device and distributed environment.")
 
             parallel_config = self.od_config.parallel_config
@@ -178,7 +178,7 @@ class DiffusionWorker:
         if profiler_type == "torch":
             return create_omni_profiler(
                 profiler_config=profiler_config,
-                worker_name=f"diffusion_rank{self.rank}",
+                worker_name=f"diffusion_rank{self.rank}_device{self.local_rank}",
                 local_rank=self.local_rank,
             )
         if profiler_type == "cuda":
@@ -310,14 +310,20 @@ class DiffusionWorker:
                             raise RuntimeError(f"Missing VAE decode task for request {req_output.req_id}.")
                         if self.vae_task_queue is None:
                             raise RuntimeError("VAE task queue is not initialized on reply rank 0.")
-                        message = task
+                        task.dit_group = getattr(self, "local_rank", 0) // getattr(self.od_config, "num_gpus", 1)
                         if task.latents is not None and task.latents.device.type == "npu":
                             task.latent_ipc = export_npu_tensor(task.latents)
                             task.latents = None
-                            message = encode_vae_task(task)
                         logger.info("DENOISE_END req_id=%s ts_ns=%d", req_output.req_id, time.monotonic_ns())
+                        task.submitted_ns = time.monotonic_ns()
+                        message = encode_vae_task(task) if task.latent_ipc is not None else task
                         self.vae_task_queue.put(message)
-                        logger.info("VAE_SUBMIT req_id=%s ts_ns=%d", req_output.req_id, time.monotonic_ns())
+                        logger.info(
+                            "VAE_SUBMIT req_id=%s group=%d ts_ns=%d",
+                            req_output.req_id,
+                            task.dit_group,
+                            task.submitted_ns,
+                        )
                     except Exception as exc:
                         logger.exception("VAE submission failed for req_id=%s", req_output.req_id)
                         req_output.denoise_completed = False
@@ -571,9 +577,11 @@ class WorkerProc:
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
         vae_task_queue: Any = None,
+        group_id: int = 0,
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
+        self.group_id = group_id
         self.wake_event = wake_event
 
         # Inter-process Communication
@@ -620,6 +628,7 @@ class WorkerProc:
         """Create a worker instance. Override in subclasses for different worker types."""
         wrapper = WorkerWrapperBase(
             gpu_id=gpu_id,
+            group_id=self.group_id,
             od_config=od_config,
             worker_extension_cls=worker_extension_cls,
             custom_pipeline_args=custom_pipeline_args,
@@ -746,14 +755,18 @@ class WorkerProc:
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
         vae_task_queue: Any = None,
+        group_id: int = 0,
     ) -> None:
         """Worker initialization and execution loops."""
         from vllm_omni.plugins import load_omni_general_plugins
 
         load_omni_general_plugins()
+        # The control queue and distributed rank are group-local. Keep the
+        # original device namespace across groups for cross-device VAE IPC.
         worker_proc = WorkerProc(
             od_config,
             gpu_id=rank,
+            group_id=group_id,
             broadcast_handle=broadcast_handle,
             wake_event=wake_event,
             worker_extension_cls=worker_extension_cls,
@@ -786,6 +799,7 @@ class WorkerWrapperBase:
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
         vae_task_queue: Any = None,
+        group_id: int = 0,
     ):
         """
         Initialize WorkerWrapperBase with support for worker extensions.
@@ -811,7 +825,7 @@ class WorkerWrapperBase:
         # through CuMemAllocator twice, which causes assertion failures in
         # sleep mode.
         worker_kwargs = {
-            "local_rank": gpu_id,
+            "local_rank": group_id * od_config.num_gpus + gpu_id if group_id else gpu_id,
             "rank": gpu_id,
             "od_config": od_config,
             "skip_load_model": self.custom_pipeline_args is not None,

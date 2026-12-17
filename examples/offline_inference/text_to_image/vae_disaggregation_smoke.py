@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""910B P0 checks: peer IPC, fixed-latent decode parity, and engine overlap.
+"""910B checks: peer IPC, decode parity, independent groups and shared VAE batching.
 
 Run from the repository root in the real Ascend environment. Both devices must
 be visible to all processes. See vae_disaggregation_p0.md for commands.
@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import multiprocessing as mp
 import os
+import queue
 import time
 import traceback
 from contextlib import suppress
@@ -64,6 +66,7 @@ def _receiver(args, tasks, copied, report):
         copied.set()
         metrics = {"ipc_and_copy_s": time.perf_counter() - start}
         if args.mode == "decode":
+            from vllm_omni.diffusion.ipc import unpack_diffusion_output_shm
             from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
             from vllm_omni.diffusion.worker.vae_worker import VAEDecodeTask, VAEWorkerProc
 
@@ -90,6 +93,29 @@ def _receiver(args, tasks, copied, report):
             torch.npu.synchronize(device)
             torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=args.rtol, atol=args.atol)
             metrics["decode_max_abs_error"] = (actual.float() - expected.float()).abs().max().item()
+            if args.vae_batch_size > 1:
+                # Exercise the actual merge, decode, split and result packing
+                # with distinct rows, independent of denoiser arrival timing.
+                worker.result_queue = queue.Queue()
+                batch = [
+                    VAEDecodeTask(f"parity-{i}", local * (1 + i / args.vae_batch_size), args.height, args.width,
+                                  submitted_ns=time.monotonic_ns())
+                    for i in range(args.vae_batch_size)
+                ]
+                worker._process_batch(batch, "full")
+                errors = []
+                for task in batch:
+                    reply = worker.result_queue.get_nowait()
+                    if reply.req_id != task.req_id or reply.error:
+                        raise RuntimeError(reply.error or "Batch result order mismatch")
+                    batched = unpack_diffusion_output_shm(reply.result).output
+                    with torch.inference_mode():
+                        reference = QwenImagePipeline._decode_latents(
+                            inline, task.latents, task.height, task.width
+                        ).output.cpu()
+                    torch.testing.assert_close(batched, reference, rtol=args.rtol, atol=args.atol)
+                    errors.append((batched.float() - reference.float()).abs().max().item())
+                metrics.update(batch_size=len(batch), batch_max_abs_error=max(errors))
         report.send({"role": "receiver", "ok": True, **metrics})
     except Exception:
         report.send({"role": "receiver", "ok": False, "error": traceback.format_exc()})
@@ -146,6 +172,9 @@ async def _run_overlap(args):
         step_execution=True,
         enable_vae_disaggregation=True,
         vae_device=args.vae_device,
+        dit_group_count=args.dit_groups,
+        vae_batch_size=args.vae_batch_size,
+        vae_max_wait_ms=args.vae_max_wait_ms,
         max_num_seqs=1,
         enforce_eager=True,
         profiler_config=(
@@ -182,14 +211,33 @@ async def _run_overlap(args):
                         "finished_ns": time.monotonic_ns(),
                         "shape": list(output.output.shape),
                         "stages": output.stage_durations,
+                        "batch": output.custom_output,
                     }
                 ),
                 flush=True,
             )
 
-        await asyncio.wait_for(asyncio.gather(*(submit(i) for i in range(args.requests))), args.timeout)
-        if engine.scheduler.get_decoding_req_ids() or engine._out_queue:
+            return output.custom_output
+
+        results = await asyncio.wait_for(asyncio.gather(*(submit(i) for i in range(args.requests))), args.timeout)
+        if engine.scheduler.get_decoding_req_ids() or engine._out_queue or engine._pending_vae_results:
             raise RuntimeError("Engine retained pending requests after completion.")
+        groups = {r["dit_group"] for r in results}
+        if groups != set(range(args.dit_groups)):
+            raise RuntimeError(f"Only DiT groups {sorted(groups)} returned results.")
+        batches = {}
+        for result in results:
+            batches.setdefault(result["vae_batch_id"], []).append(result)
+        shared = False
+        for batch in batches.values():
+            if any(r["vae_batch_size"] != len(batch) for r in batch) or len(batch) > args.vae_batch_size:
+                raise RuntimeError(f"Inconsistent VAE batch membership: {batch}")
+            if len(batch) == args.vae_batch_size and len({r["dit_group"] for r in batch}) > 1:
+                shared = True
+        print(json.dumps({"groups": sorted(groups), "batch_sizes": [len(b) for b in batches.values()],
+                          "shared_full_batch": shared}), flush=True)
+        if args.require_shared_batch and not shared:
+            raise RuntimeError("No full VAE batch combined different DiT groups within the configured wait.")
         print("All requests completed. Inspect device traces to establish actual overlap.", flush=True)
     finally:
         if args.trace_dir:
@@ -203,7 +251,11 @@ def main():
     parser.add_argument("--mode", choices=("ipc", "decode", "overlap"), default="ipc")
     parser.add_argument("--model", help="Local Qwen-Image-2512 directory or Hugging Face model ID")
     parser.add_argument("--dit-device", type=int, default=0, help="Source device for ipc/decode modes")
-    parser.add_argument("--dit-devices", type=int, default=1, help="DiT TP size for overlap mode, using devices 0..N-1")
+    parser.add_argument("--dit-devices", type=int, default=1, help="TP size per DiT group in overlap mode")
+    parser.add_argument("--dit-groups", type=int, default=1, help="Number of independent DiT groups")
+    parser.add_argument("--vae-batch-size", type=int, default=1, help="Target number of requests per VAE decode")
+    parser.add_argument("--vae-max-wait-ms", type=float, default=0.0, help="Max extra wait since oldest submission")
+    parser.add_argument("--require-shared-batch", action="store_true", help="Require a full batch from multiple groups")
     parser.add_argument("--vae-device", type=int, default=1)
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=512)
@@ -221,13 +273,21 @@ def main():
         parser.error("height and width must be positive multiples of 16")
     if args.dit_devices < 1 or args.requests < 2 or args.steps < 1 or args.timeout <= 0:
         parser.error("require dit-devices >= 1, requests >= 2, steps >= 1, timeout > 0")
+    if args.dit_groups < 1 or args.vae_batch_size < 1 or args.requests < args.dit_groups:
+        parser.error("require requests >= dit-groups >= 1 and vae-batch-size >= 1")
+    if not math.isfinite(args.vae_max_wait_ms) or args.vae_max_wait_ms < 0:
+        parser.error("vae-max-wait-ms must be finite and non-negative")
+    if args.require_shared_batch and (
+        args.mode != "overlap" or args.dit_groups < 2 or not 2 <= args.vae_batch_size <= args.requests
+    ):
+        parser.error("shared batch verification needs overlap, multiple groups and 2 <= batch size <= requests")
     import torch_npu
 
     count = torch.npu.device_count()
     if min(args.dit_device, args.vae_device) < 0 or max(args.dit_device, args.vae_device) >= count:
         parser.error(f"devices must be within the {count} visible NPUs")
     if args.mode == "overlap":
-        if args.vae_device < args.dit_devices or args.dit_devices > count:
+        if args.vae_device < args.dit_devices * args.dit_groups:
             parser.error("VAE must use a visible device outside DiT devices 0..N-1")
     elif args.dit_device == args.vae_device:
         parser.error("DiT/source and VAE must use different NPUs")

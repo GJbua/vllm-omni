@@ -30,6 +30,7 @@ from vllm_omni.diffusion.registry import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import RequestScheduler, SchedulerInterface, StepScheduler
+from vllm_omni.diffusion.sched.dit_groups import DiTGroupRouter
 from vllm_omni.diffusion.sched.interface import DiffusionRequestStatus
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.diffusion.worker.vae_worker import VAEDecodeResult
@@ -118,9 +119,19 @@ class DiffusionEngine:
         self.vae_result_collector_thread: threading.Thread | None = None
         self._pending_vae_results: dict[str, VAEDecodeResult] = {}
         self._vae_terminal_error: str | None = None
+        self._dit_router: DiTGroupRouter | None = None
+        self._extra_worker_threads: list[threading.Thread] = []
 
         try:
+            group_count = getattr(od_config, "dit_group_count", 1)
+            if group_count > 1:
+                if not self.vae_disaggregation_enabled or not hasattr(self.executor, "execute_group_step"):
+                    raise ValueError("Multiple DiT groups require the multiprocess VAE executor.")
+                self._dit_router = DiTGroupRouter(group_count, self.scheduler.max_num_running_reqs)
+                self.scheduler.max_num_running_reqs *= group_count
             self._dummy_run()
+            for group_id in range(1, group_count):
+                self._dummy_run(group_id)
         except Exception as e:
             logger.error(f"Dummy run failed: {e}")
             self.close()
@@ -149,6 +160,11 @@ class DiffusionEngine:
                 name="DiffusionEngineWorker",
             )
             self.worker_thread.start()
+            if getattr(self, "_dit_router", None) is not None:
+                for group_id in range(1, self._dit_router.group_count):
+                    thread = threading.Thread(target=self._busy_loop, args=(group_id,), name=f"DiffusionDiT-{group_id}")
+                    self._extra_worker_threads.append(thread)
+                    thread.start()
             self._loop_started = True
 
     async def step(self, request: OmniDiffusionRequest) -> list[OmniRequestOutput]:
@@ -379,18 +395,28 @@ class DiffusionEngine:
 
             return results
 
-    def _busy_loop(self):
+    def _busy_loop(self, group_id: int = 0):
+        router = getattr(self, "_dit_router", None)
         while not self.stop_event.is_set():
-            self._process_aborts_queue()
-
             with self._cv:
+                self._process_aborts_queue()
                 while not self.scheduler.has_requests() and not self.stop_event.is_set():
                     self._cv.wait(timeout=1.0)
+                    self._process_aborts_queue()
 
                 if self.stop_event.is_set():
                     break
 
                 sched_output = self.scheduler.schedule()
+                if router is not None:
+                    if sched_output.finished_req_ids:
+                        self._handle_finished_requests(sched_output.finished_req_ids, None)
+                    if sched_output.scheduled_new_reqs:
+                        self._cv.notify_all()
+                    sched_output = router.select(sched_output, group_id)
+                    if sched_output.is_empty:
+                        self._cv.wait(timeout=1.0)
+                        continue
 
             if sched_output.is_empty:
                 with self._cv:
@@ -398,7 +424,11 @@ class DiffusionEngine:
                 continue
 
             try:
-                runner_output = self.execute_fn(sched_output)
+                runner_output = (
+                    self.execute_fn(sched_output)
+                    if router is None
+                    else self.executor.execute_group_step(group_id, sched_output)
+                )
             except Exception as exc:
                 logger.error(
                     "Execution failed for diffusion requests %s", sched_output.scheduled_req_ids, exc_info=True
@@ -415,9 +445,15 @@ class DiffusionEngine:
                     ]
                 )
 
-            self._process_aborts_queue()
             with self._cv:
+                self._process_aborts_queue()
                 finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
+                if router is not None:
+                    for rid in sched_output.scheduled_req_ids:
+                        state = self.scheduler.get_request_state(rid)
+                        if state is not None and state.status == DiffusionRequestStatus.DECODING:
+                            router.release(rid, cleanup=False)
+                    self._cv.notify_all()
                 self._handle_finished_requests(finished_req_ids, runner_output)
                 self._drain_pending_vae_results(sched_output.scheduled_req_ids)
                 vae_terminal_error = getattr(self, "_vae_terminal_error", None)
@@ -572,7 +608,7 @@ class DiffusionEngine:
         sched_req_id = self.add_request(request)
         return await self.get_result(sched_req_id)
 
-    def add_req_and_wait_for_response(self, request: OmniDiffusionRequest) -> DiffusionOutput:
+    def add_req_and_wait_for_response(self, request: OmniDiffusionRequest, group_id: int = 0) -> DiffusionOutput:
         with self._rpc_lock:
             target_sched_req_id = self.scheduler.add_request(request)
 
@@ -591,7 +627,11 @@ class DiffusionEngine:
                 # within _dummy_run, only one request will be scheduled
                 sched_req_id = sched_output.scheduled_req_ids[0]
                 try:
-                    runner_output = self.execute_fn(sched_output)
+                    runner_output = (
+                        self.executor.execute_group_step(group_id, sched_output)
+                        if group_id
+                        else self.execute_fn(sched_output)
+                    )
                 except EngineDeadError:
                     raise
                 except Exception as exc:
@@ -624,8 +664,7 @@ class DiffusionEngine:
                         raise RuntimeError("Standalone VAE worker stopped during dummy run.")
                     if vae_result.req_id != target_sched_req_id:
                         raise RuntimeError(
-                            "Dummy run received a VAE result for an unexpected request: "
-                            f"{vae_result.req_id!r}."
+                            f"Dummy run received a VAE result for an unexpected request: {vae_result.req_id!r}."
                         )
                     self._complete_vae_result(vae_result)
                     completed_output = vae_result.result
@@ -665,7 +704,7 @@ class DiffusionEngine:
             if is_start:
                 raise RuntimeError(f"Could not {action} profiler: {e}") from e
 
-    def _dummy_run(self):
+    def _dummy_run(self, group_id: int = 0):
         """A dummy run to warm up the model."""
         num_inference_steps = 1
         height = 512
@@ -703,7 +742,7 @@ class DiffusionEngine:
         )
         logger.info("dummy run to warm up the model")
         request = self.pre_process_func(req) if self.pre_process_func is not None else req
-        output = self.add_req_and_wait_for_response(request)
+        output = self.add_req_and_wait_for_response(request, group_id=group_id)
         if output.error:
             raise RuntimeError(f"Dummy run failed: {output.error}")
 
@@ -761,12 +800,13 @@ class DiffusionEngine:
             with self._cv:
                 self.stop_event.set()
                 self._cv.notify_all()
-        if hasattr(self, "worker_thread") and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=10)
-            if self.worker_thread.is_alive():
-                logger.warning("Worker thread did not terminate within 10s, resources may not be released.")
-            else:
-                self._loop_started = False
+        threads = [getattr(self, "worker_thread", None), *getattr(self, "_extra_worker_threads", [])]
+        for thread in threads:
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=10)
+                if thread.is_alive():
+                    logger.warning("Worker thread %s did not terminate within 10s.", thread.name)
+        self._loop_started = False
         try:
             if hasattr(self, "executor"):
                 self.executor.shutdown()
@@ -825,6 +865,8 @@ class DiffusionEngine:
         runner_output: RunnerOutput | None = None,
         missing_result_error: str = "Diffusion scheduler finished target request without execution output.",
     ) -> DiffusionOutput:
+        if getattr(self, "_dit_router", None) is not None:
+            self._dit_router.release(sched_req_id)
         state = self.scheduler.get_request_state(sched_req_id)
         popped_state = self.scheduler.pop_request_state(sched_req_id)
         state = state or popped_state

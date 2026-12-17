@@ -442,7 +442,10 @@ def init_distributed_environment(
             world_size=world_size,
             rank=rank,
         )
-        device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
+        # Independent DiT groups each start at rank zero on different devices.
+        device_id = (
+            local_rank if local_rank >= 0 else torch.distributed.get_rank() % current_omni_platform.get_device_count()
+        )
         current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
     # set the local rank
     # local_rank is not available in torch ProcessGroup,

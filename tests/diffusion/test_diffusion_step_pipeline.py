@@ -913,12 +913,18 @@ class TestSupportedPipelines:
                 "step_execution": True,
                 "enable_vae_disaggregation": True,
                 "vae_device": 2,
+                "dit_group_count": 2,
+                "vae_batch_size": 4,
+                "vae_max_wait_ms": 12.5,
             }
         )[0]
 
         assert stage_cfg["engine_args"]["step_execution"] is True
         assert stage_cfg["engine_args"]["enable_vae_disaggregation"] is True
         assert stage_cfg["engine_args"]["vae_device"] == 2
+        assert stage_cfg["engine_args"]["dit_group_count"] == 2
+        assert stage_cfg["engine_args"]["vae_batch_size"] == 4
+        assert stage_cfg["engine_args"]["vae_max_wait_ms"] == 12.5
         assert stage_cfg["runtime"]["devices"] == "0,1,2"
 
     def test_stage_config_factory_keeps_vae_device_visible(self):
