@@ -519,6 +519,16 @@ class OmniDiffusionConfig:
 
     # Step mode settings
     step_execution: bool = False
+    # Run final Qwen-Image VAE decode in a standalone process.  This MVP is
+    # intentionally opt-in while model and parallelism coverage is limited.
+    enable_vae_disaggregation: bool = False
+    # Local accelerator index used by the standalone VAE process.
+    vae_device: int = 0
+    # Independent DiT replicas. num_gpus and max_num_seqs are per group.
+    dit_group_count: int = 1
+    # Cross-request VAE batching. A size of one preserves single-task decode.
+    vae_batch_size: int = 1
+    vae_max_wait_ms: float = 0.0
 
     # sleep mode
     enable_sleep_mode: bool = False

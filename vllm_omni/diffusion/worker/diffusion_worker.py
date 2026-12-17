@@ -11,6 +11,7 @@ to DiffusionModelRunner.
 import gc
 import multiprocessing as mp
 import os
+import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from types import SimpleNamespace
@@ -46,6 +47,8 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
+from vllm_omni.diffusion.worker.vae_ipc import export_npu_tensor
+from vllm_omni.diffusion.worker.vae_worker import encode_vae_task
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.profiler import OmniTorchProfilerWrapper, create_omni_profiler
@@ -73,6 +76,7 @@ class DiffusionWorker:
         rank: int,
         od_config: OmniDiffusionConfig,
         skip_load_model: bool = False,
+        vae_task_queue: Any = None,
     ):
         self.local_rank = local_rank
         self.rank = rank
@@ -82,6 +86,7 @@ class DiffusionWorker:
         self.model_runner: DiffusionModelRunner | None = None
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
         self.lora_manager: DiffusionLoRAManager | None = None
+        self.vae_task_queue = vae_task_queue
         self.stage_id = getattr(od_config, "stage_id", 0)
         self.init_device()
         # Create model runner
@@ -109,7 +114,7 @@ class DiffusionWorker:
         os.environ["WORLD_SIZE"] = str(world_size)
 
         # Setup device
-        self.device = current_omni_platform.get_torch_device(rank)
+        self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
         # Create vllm_config for parallel configuration. Pass explicit device_config
@@ -149,7 +154,7 @@ class DiffusionWorker:
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
         ):
-            init_distributed_environment(world_size=world_size, rank=rank)
+            init_distributed_environment(world_size=world_size, rank=rank, local_rank=self.local_rank)
             logger.info(f"Worker {self.rank}: Initialized device and distributed environment.")
 
             parallel_config = self.od_config.parallel_config
@@ -173,7 +178,7 @@ class DiffusionWorker:
         if profiler_type == "torch":
             return create_omni_profiler(
                 profiler_config=profiler_config,
-                worker_name=f"diffusion_rank{self.rank}",
+                worker_name=f"diffusion_rank{self.rank}_device{self.local_rank}",
                 local_rank=self.local_rank,
             )
         if profiler_type == "cuda":
@@ -278,10 +283,54 @@ class DiffusionWorker:
 
         if any(new_req.req.sampling_params.lora_request is not None for new_req in scheduler_output.scheduled_new_reqs):
             raise ValueError("Step mode does not support LoRA yet.")
+        vae_disaggregation_enabled = (
+            getattr(
+                getattr(self, "od_config", None),
+                "enable_vae_disaggregation",
+                False,
+            )
+            is True
+        )
+        if vae_disaggregation_enabled and getattr(self, "rank", 0) == 0:
+            for new_req in scheduler_output.scheduled_new_reqs:
+                logger.info("DENOISE_BEGIN req_id=%s ts_ns=%d", new_req.sched_req_id, time.monotonic_ns())
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
         with ctx:
             output = self.model_runner.execute_stepwise(scheduler_output)
+        if vae_disaggregation_enabled:
+            runner_outputs = getattr(output, "runner_outputs", [output])
+            for req_output in runner_outputs:
+                if not getattr(req_output, "denoise_completed", False):
+                    continue
+                task = getattr(req_output, "vae_task", None)
+                if getattr(self, "rank", 0) == 0:
+                    try:
+                        if task is None:
+                            raise RuntimeError(f"Missing VAE decode task for request {req_output.req_id}.")
+                        if self.vae_task_queue is None:
+                            raise RuntimeError("VAE task queue is not initialized on reply rank 0.")
+                        task.dit_group = getattr(self, "local_rank", 0) // getattr(self.od_config, "num_gpus", 1)
+                        if task.latents is not None and task.latents.device.type == "npu":
+                            task.latent_ipc = export_npu_tensor(task.latents)
+                            task.latents = None
+                        logger.info("DENOISE_END req_id=%s ts_ns=%d", req_output.req_id, time.monotonic_ns())
+                        task.submitted_ns = time.monotonic_ns()
+                        message = encode_vae_task(task) if task.latent_ipc is not None else task
+                        self.vae_task_queue.put(message)
+                        logger.info(
+                            "VAE_SUBMIT req_id=%s group=%d ts_ns=%d",
+                            req_output.req_id,
+                            task.dit_group,
+                            task.submitted_ns,
+                        )
+                    except Exception as exc:
+                        logger.exception("VAE submission failed for req_id=%s", req_output.req_id)
+                        req_output.denoise_completed = False
+                        req_output.finished = True
+                        req_output.result = DiffusionOutput(error=f"VAE submission failed: {exc}")
+                # Never let the latent-bearing task cross Worker -> Engine IPC.
+                req_output.vae_task = None
         if profiler:
             profiler.step()
         return output
@@ -527,9 +576,12 @@ class WorkerProc:
         wake_event: mp.Event,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        vae_task_queue: Any = None,
+        group_id: int = 0,
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
+        self.group_id = group_id
         self.wake_event = wake_event
 
         # Inter-process Communication
@@ -556,7 +608,13 @@ class WorkerProc:
         assert od_config.master_port is not None
 
         # Create worker using WorkerWrapperBase for extension support
-        self.worker = self._create_worker(gpu_id, od_config, worker_extension_cls, custom_pipeline_args)
+        self.worker = self._create_worker(
+            gpu_id,
+            od_config,
+            worker_extension_cls,
+            custom_pipeline_args,
+            vae_task_queue,
+        )
         self._running = True
 
     def _create_worker(
@@ -565,13 +623,16 @@ class WorkerProc:
         od_config: OmniDiffusionConfig,
         worker_extension_cls: str | None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        vae_task_queue: Any = None,
     ) -> DiffusionWorker:
         """Create a worker instance. Override in subclasses for different worker types."""
         wrapper = WorkerWrapperBase(
             gpu_id=gpu_id,
+            group_id=self.group_id,
             od_config=od_config,
             worker_extension_cls=worker_extension_cls,
             custom_pipeline_args=custom_pipeline_args,
+            vae_task_queue=vae_task_queue,
         )
         return wrapper
 
@@ -693,18 +754,24 @@ class WorkerProc:
         wake_event: mp.Event,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        vae_task_queue: Any = None,
+        group_id: int = 0,
     ) -> None:
         """Worker initialization and execution loops."""
         from vllm_omni.plugins import load_omni_general_plugins
 
         load_omni_general_plugins()
+        # The control queue and distributed rank are group-local. Keep the
+        # original device namespace across groups for cross-device VAE IPC.
         worker_proc = WorkerProc(
             od_config,
             gpu_id=rank,
+            group_id=group_id,
             broadcast_handle=broadcast_handle,
             wake_event=wake_event,
             worker_extension_cls=worker_extension_cls,
             custom_pipeline_args=custom_pipeline_args,
+            vae_task_queue=vae_task_queue,
         )
         logger.info(f"Worker {rank}: Scheduler loop started.")
         pipe_writer.send(
@@ -731,6 +798,8 @@ class WorkerWrapperBase:
         wake_event: mp.Event = None,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        vae_task_queue: Any = None,
+        group_id: int = 0,
     ):
         """
         Initialize WorkerWrapperBase with support for worker extensions.
@@ -755,11 +824,16 @@ class WorkerWrapperBase:
         # since re_init_pipeline will handle it. This avoids allocating memory
         # through CuMemAllocator twice, which causes assertion failures in
         # sleep mode.
+        worker_kwargs = {
+            "local_rank": group_id * od_config.num_gpus + gpu_id if group_id else gpu_id,
+            "rank": gpu_id,
+            "od_config": od_config,
+            "skip_load_model": self.custom_pipeline_args is not None,
+        }
+        if getattr(od_config, "enable_vae_disaggregation", False) is True:
+            worker_kwargs["vae_task_queue"] = vae_task_queue
         self.worker = worker_class(
-            local_rank=gpu_id,
-            rank=gpu_id,
-            od_config=od_config,
-            skip_load_model=(self.custom_pipeline_args is not None),
+            **worker_kwargs,
         )
 
         # Re-initialize pipeline with custom pipeline if provided
