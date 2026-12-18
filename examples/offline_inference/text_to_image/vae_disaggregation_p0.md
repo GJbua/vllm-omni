@@ -1,10 +1,10 @@
 # DiT/VAE disaggregation: P0 verification on Ascend
 
 Run from the repository root using the installed vLLM-Omni Ascend environment.
-No batching knobs or sampling-key changes are required. The VAE worker is a
-sibling of the DiT workers, owned by their executor. `num_gpus` counts DiT ranks
-only. `vae_device` is an index into the stage's visible devices, not a physical
-device ID. For explicit stage YAML, include both DiT and VAE cards in
+The [online launcher and benchmark](../../../benchmarks/dit_vae/README.md) use the same executor.
+The executor owns the DiT and VAE workers. `num_gpus` counts the ranks in
+one DiT group. `vae_device` indexes the stage's visible devices.
+For explicit stage YAML, include both DiT and VAE cards in
 `runtime.devices`; the two default configuration factories now include the VAE.
 
 First record `npu-smi info`, the installed HDK/CANN versions and the Git commit.
@@ -68,8 +68,25 @@ copy. Shared IPC storage is released only after that copy completes. Outputs,
 including small tensors below the shared-memory threshold, return on CPU.
 Transport/submit errors fail the corresponding request; process death follows
 the executor's existing failure path. Live-but-stalled worker recovery,
-batching, multiple independent DiT groups, cancellation of queued VAE tasks,
-and production backpressure remain outside this P0 change.
+cancellation of queued VAE tasks and production backpressure remain outside
+this check.
+
+## 4. Independent INT8 DiT groups sharing one VAE
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2 \
+python examples/offline_inference/text_to_image/vae_disaggregation_smoke.py \
+  --mode overlap --model /path/to/Qwen-Image --quantization int8 \
+  --dit-devices 1 --dit-groups 2 --vae-device 2 --vae-batch-size 2 \
+  --vae-max-wait-ms 5 --height 512 --width 512 --steps 5 --requests 4
+```
+
+`--dit-devices` is TP per group. `--quantization int8` only applies to
+`overlap` and leaves the VAE dtype unchanged. Omit it for the original
+unquantized path on BF16 weights. Check `groups`, `batch_sizes` and
+`shared_full_batch` in the output. Add `--require-shared-batch` only when
+testing that a full batch actually mixed requests from different groups.
+A short wait can legitimately produce singleton batches.
 
 ## CPU contract/regression tests (full project dependencies required)
 

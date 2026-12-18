@@ -972,6 +972,19 @@ async def benchmark(args):
 
     pbar.close()
 
+    if getattr(args, "request_log", None):
+        with open(args.request_log, "w", encoding="utf-8") as log:
+            for index, (req, output) in enumerate(zip(requests_list, outputs)):
+                row = {
+                    "index": index,
+                    "request_id": req.request_id,
+                    "start_offset_s": output.start_time - start_time,
+                    "latency_s": output.latency,
+                    "success": output.success,
+                    "error": output.error,
+                }
+                log.write(json.dumps(row) + "\n")
+
     # Calculate metrics
     metrics = calculate_metrics(outputs, total_duration, requests_list, args, args.slo)
 
@@ -1130,6 +1143,7 @@ if __name__ == "__main__":
         help="Random seed (for diffusion models).",
     )
     parser.add_argument("--fps", type=int, default=None, help="FPS (for video).")
+    parser.add_argument("--request-log", help="Optional measured request timings and errors in JSON Lines format.")
     parser.add_argument("--output-file", type=str, default=None, help="Output JSON file for metrics.")
     parser.add_argument(
         "--slo",

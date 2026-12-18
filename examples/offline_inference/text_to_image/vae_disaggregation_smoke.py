@@ -168,6 +168,7 @@ async def _run_overlap(args):
         model=args.model,
         model_class_name="QwenImagePipeline",
         dtype=getattr(torch, args.dtype),
+        quantization_config=args.quantization,
         parallel_config=DiffusionParallelConfig(tensor_parallel_size=args.dit_devices),
         step_execution=True,
         enable_vae_disaggregation=True,
@@ -249,7 +250,7 @@ async def _run_overlap(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("ipc", "decode", "overlap"), default="ipc")
-    parser.add_argument("--model", help="Local Qwen-Image-2512 directory or Hugging Face model ID")
+    parser.add_argument("--model", help="Local Qwen-Image directory or Hugging Face model ID")
     parser.add_argument("--dit-device", type=int, default=0, help="Source device for ipc/decode modes")
     parser.add_argument("--dit-devices", type=int, default=1, help="TP size per DiT group in overlap mode")
     parser.add_argument("--dit-groups", type=int, default=1, help="Number of independent DiT groups")
@@ -260,6 +261,7 @@ def main():
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    parser.add_argument("--quantization", choices=("int8",), help="Quantize the DiT in overlap mode only")
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--requests", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=900)
@@ -267,6 +269,8 @@ def main():
     parser.add_argument("--rtol", type=float, default=1e-3)
     parser.add_argument("--atol", type=float, default=1e-3)
     args = parser.parse_args()
+    if args.quantization and args.mode != "overlap":
+        parser.error("--quantization applies only to --mode overlap")
     if args.mode != "ipc" and not args.model:
         parser.error("--model is required for decode/overlap")
     if min(args.height, args.width) <= 0 or args.height % 16 or args.width % 16:
@@ -299,6 +303,7 @@ def main():
                 "ASCEND_RT_VISIBLE_DEVICES": os.getenv("ASCEND_RT_VISIBLE_DEVICES"),
                 "ASCEND_HOME_PATH": os.getenv("ASCEND_HOME_PATH"),
                 "visible_npus": count,
+                "quantization": args.quantization,
             }
         ),
         flush=True,
