@@ -5,6 +5,7 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export PYTHONPATH="$here/../..${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 if [[ ${1:-} == --dry-run ]]; then
     shift
@@ -16,10 +17,19 @@ if [[ $# == 0 || $1 == --help || $1 == -h ]]; then
 fi
 
 : "${MODEL:?Set MODEL to your Qwen-Image directory or model ID}"
-config=$(mktemp "${TMPDIR:-/tmp}/dit-vae.XXXXXXXX.yaml")
-trap 'rm -f -- "$config"' EXIT
+if [[ -n ${DIT_VAE_METRICS_DIR:-} ]]; then
+    mkdir -p -- "$DIT_VAE_METRICS_DIR"
+    config="$DIT_VAE_METRICS_DIR/stage.yaml"
+else
+    config=$(mktemp "${TMPDIR:-/tmp}/dit-vae.XXXXXXXX.yaml")
+    trap 'rm -f -- "$config"' EXIT
+fi
 python "$here/config.py" "$@" > "$config"
 cat "$config"
-vllm serve "$MODEL" --omni --stage-configs-path "$config" \
-    --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}" \
-    --stage-init-timeout "${STAGE_INIT_TIMEOUT:-900}" --init-timeout "${INIT_TIMEOUT:-1800}"
+cmd=(vllm serve "$MODEL" --omni --stage-configs-path "$config"
+    --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}"
+    --stage-init-timeout "${STAGE_INIT_TIMEOUT:-900}" --init-timeout "${INIT_TIMEOUT:-1800}")
+if [[ -n ${DIT_VAE_METRICS_DIR:-} ]]; then
+    exec "${cmd[@]}"
+fi
+"${cmd[@]}"

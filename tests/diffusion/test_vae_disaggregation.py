@@ -3,6 +3,7 @@
 """CPU tests for independent denoisers and shared Qwen VAE batching."""
 
 import asyncio
+import json
 import queue
 import threading
 from types import SimpleNamespace
@@ -66,6 +67,23 @@ def test_full_batch_single_decode_split_by_rows(worker):
         torch.testing.assert_close(reply.result.output, torch.full((rows, 1, 4, 4), float(value)))
         assert reply.result.custom_output == dict(dit_group=group, vae_batch_id=1, vae_batch_size=2, vae_batch_trigger="full")
     assert worker.result_queue.empty()
+
+
+def test_batch_trace_is_one_record_per_decode(worker, monkeypatch, tmp_path):
+    monkeypatch.setenv("DIT_VAE_METRICS_DIR", str(tmp_path))
+    for i in range(3):
+        worker.task_queue.put(_task(str(i), i, dit_group=i % 2))
+    worker.task_queue.put(None)
+    worker.busy_loop()
+    path, = tmp_path.glob("worker-*.jsonl")
+    batches = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [b["request_ids"] for b in batches] == [["0", "1"], ["2"]]
+    assert [b["batch_size"] for b in batches] == [2, 1]
+    assert [b["vae_batch_id"] for b in batches] == [1, 2]
+    assert worker.vae.decode.call_count == len(batches)
+    for b in batches:
+        assert b["batch_end_time"] - b["batch_start_time"] == pytest.approx(b["decode_duration_ms"] * 1e6)
+        assert len(b["input_copy_ms"]) == len(b["queue_wait_time_ms"]) == b["batch_size"]
 
 
 def test_deadline_includes_queue_age_and_never_resets(worker, monkeypatch):

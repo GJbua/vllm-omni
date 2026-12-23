@@ -18,6 +18,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.ipc import pack_diffusion_output_shm
+from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
 from vllm_omni.diffusion.worker.vae_ipc import NPUTensorIPC, copy_npu_tensor, ipc_from_wire, ipc_to_wire
 from vllm_omni.platforms import current_omni_platform
 
@@ -42,6 +43,7 @@ class VAEDecodeTask:
     latent_ipc: NPUTensorIPC | None = None
     dit_group: int = 0
     submitted_ns: int = 0
+    received_ns: int = 0
 
 
 @dataclass
@@ -92,6 +94,7 @@ class VAEWorkerProc:
         self.device = self._init_device()
         self.vae = self._load_vae()
         self.vae_scale_factor = 2 ** len(self.vae.temperal_downsample)
+        record_model(self.device, self.vae)
 
     def _init_device(self) -> torch.device:
         device_index = int(getattr(self.od_config, "vae_device", 0))
@@ -107,13 +110,13 @@ class VAEWorkerProc:
 
         model = self.od_config.model
         local_files_only = os.path.exists(model)
-        # Match the dtype context used by DiffusersPipelineLoader when it
-        # constructs the inline Qwen pipeline; preserve Diffusers' own policy.
+        # Match the inline pipeline even when diffusers defaults to FP32.
         with set_default_torch_dtype(self.od_config.dtype):
             vae = AutoencoderKLQwenImage.from_pretrained(
                 model,
                 subfolder="vae",
                 local_files_only=local_files_only,
+                torch_dtype=self.od_config.dtype,
             ).to(self.device)
         vae.use_slicing = bool(self.od_config.vae_use_slicing)
         vae.use_tiling = bool(self.od_config.vae_use_tiling)
@@ -140,20 +143,19 @@ class VAEWorkerProc:
     def _copy_latents(self, task: VAEDecodeTask) -> torch.Tensor:
         copy_start = time.perf_counter()
         if task.latent_ipc is not None:
+            # copy_npu_tensor synchronizes the destination before releasing
+            # the imported mapping. A second device barrier is redundant.
             latents = copy_npu_tensor(task.latent_ipc, self.device, self.vae.dtype)
         elif task.latents is not None:
             latents = task.latents.to(device=self.device, dtype=self.vae.dtype)
+            current_omni_platform.synchronize()
         else:
             raise ValueError("VAE task has neither latents nor an IPC descriptor.")
-        current_omni_platform.synchronize()
         task.stage_durations["vae_input_copy"] = time.perf_counter() - copy_start
         logger.info("VAE_LOCAL_COPY_END req_id=%s device=%s ts_ns=%d", task.req_id, self.device, time.monotonic_ns())
         return latents
 
-    def _decode_latents(self, task: VAEDecodeTask, latents: torch.Tensor) -> DiffusionOutput:
-        if task.output_type == "latent":
-            return DiffusionOutput(output=latents, stage_durations=task.stage_durations)
-
+    def prepare_latents(self, task: VAEDecodeTask, latents: torch.Tensor) -> torch.Tensor:
         latents = self._unpack_latents(latents, task.height, task.width, self.vae_scale_factor)
         latents_mean = (
             torch.tensor(self.vae.config.latents_mean)
@@ -163,14 +165,25 @@ class VAEWorkerProc:
         latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
             latents.device, latents.dtype
         )
-        latents = latents / latents_std + latents_mean
+        return latents / latents_std + latents_mean
+
+    def decode_prepared(self, latents: torch.Tensor) -> torch.Tensor:
+        """One device-resident decode, also used by the standalone microbenchmark."""
+        return self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+
+    def _decode_latents(self, task: VAEDecodeTask, latents: torch.Tensor) -> DiffusionOutput:
+        if task.output_type == "latent":
+            return DiffusionOutput(output=latents, stage_durations=task.stage_durations)
+
+        latents = self.prepare_latents(task, latents)
         current_omni_platform.synchronize()
-        decode_start = time.perf_counter()
         logger.info("VAE_DECODE_BEGIN req_id=%s device=%s ts_ns=%d", task.req_id, self.device, time.monotonic_ns())
         with torch.inference_mode(), torch.profiler.record_function(f"vae_decode:{task.req_id}"):
-            image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
-        current_omni_platform.synchronize()
-        task.stage_durations["vae_decode"] = time.perf_counter() - decode_start
+            self._decode_start_ns = time.monotonic_ns()
+            image = self.decode_prepared(latents)
+            current_omni_platform.synchronize()
+            self._decode_end_ns = time.monotonic_ns()
+        task.stage_durations["vae_decode"] = (self._decode_end_ns - self._decode_start_ns) / 1e9
         logger.info("VAE_DECODE_END req_id=%s device=%s ts_ns=%d", task.req_id, self.device, time.monotonic_ns())
         return DiffusionOutput(output=image, stage_durations=task.stage_durations)
 
@@ -212,6 +225,7 @@ class VAEWorkerProc:
                 continue
 
             now = time.monotonic_ns()
+            task.received_ns = now
             if not task.submitted_ns:
                 task.submitted_ns = now
             expires = task.submitted_ns + wait_ns
@@ -239,6 +253,9 @@ class VAEWorkerProc:
 
     def _process_batch(self, tasks: list[VAEDecodeTask], trigger: str) -> None:
         now = time.monotonic_ns()
+        # Collection time after parsing the first descriptor. Includes parsing
+        # subsequent descriptors, excludes waiting for the worker to become idle.
+        self._formation_ms = (now - tasks[0].received_ns) / 1e6 if tasks[0].received_ns else None
         for task in tasks:
             task.stage_durations["vae_queue_wait"] = (now - task.submitted_ns) / 1e9
         if len(tasks) == 1:
@@ -250,6 +267,7 @@ class VAEWorkerProc:
                 logger.exception("VAE decode failed for req_id=%s", task.req_id)
                 self.result_queue.put(VAEDecodeResult(req_id=task.req_id, error=str(exc)))
                 return
+            self._record_batch(tasks, trigger, output.output.shape[0])
             self._return_output(task, output, 1, trigger)
             return
 
@@ -281,6 +299,28 @@ class VAEWorkerProc:
         else:
             self._decode_ready(ready, trigger)
 
+    def _record_batch(self, tasks: list[VAEDecodeTask], trigger: str, images: int) -> None:
+        if not os.getenv("DIT_VAE_METRICS_DIR") or tasks[0].output_type == "latent":
+            return
+        record_event(
+            "batch",
+            vae_batch_id=self._batch_id,
+            batch_size=images,
+            request_ids=[t.req_id for t in tasks],
+            dit_groups=[t.dit_group for t in tasks],
+            trigger=trigger,
+            batch_start_time=self._decode_start_ns,
+            batch_end_time=self._decode_end_ns,
+            decode_duration_ms=(self._decode_end_ns - self._decode_start_ns) / 1e6,
+            queue_wait_time_ms=[t.stage_durations["vae_queue_wait"] * 1000 for t in tasks],
+            batch_formation_wait_ms=self._formation_ms,
+            input_copy_ms=[t.stage_durations["vae_input_copy"] * 1000 for t in tasks],
+            source_export_ms=[
+                t.stage_durations["vae_source_export"] * 1000 if "vae_source_export" in t.stage_durations else None
+                for t in tasks
+            ],
+        )
+
     def _begin_decode(self, tasks: list[VAEDecodeTask], trigger: str) -> None:
         # Assign an ID per actual decode, even when a mixed-shape collection
         # has to be processed as individual requests.
@@ -309,6 +349,7 @@ class VAEWorkerProc:
             for task, _ in ready:
                 self.result_queue.put(VAEDecodeResult(req_id=task.req_id, error=str(exc)))
             return
+        self._record_batch([task for task, _ in ready], trigger, sum(sizes))
         for (task, _), image in zip(ready, images, strict=True):
             if "vae_decode" in first.stage_durations:
                 task.stage_durations["vae_decode"] = first.stage_durations["vae_decode"]

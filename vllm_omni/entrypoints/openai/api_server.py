@@ -1640,7 +1640,12 @@ async def generate_images(request: ImageGenerationRequest, raw_request: Request)
         }
         if request.size:
             response_kwargs["size"] = size_str
-        return ImageGenerationResponse(**response_kwargs)
+        response = ImageGenerationResponse(**response_kwargs)
+        if os.getenv("DIT_VAE_METRICS_DIR"):
+            # Correlate successful images with the scheduler without accepting
+            # caller-supplied scheduler IDs or matching by arrival time.
+            return JSONResponse(response.model_dump(mode="json"), headers={"X-Dit-Vae-Request-Id": request_id})
+        return response
 
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)

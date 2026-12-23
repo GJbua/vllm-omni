@@ -46,6 +46,7 @@ from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 from vllm_omni.diffusion.worker.vae_ipc import export_npu_tensor
 from vllm_omni.diffusion.worker.vae_worker import encode_vae_task
@@ -205,6 +206,9 @@ class DiffusionWorker:
             )
             current_omni_platform.synchronize()
             gc.collect()
+        if os.getenv("DIT_VAE_METRICS_DIR"):
+            pipeline = self.model_runner.pipeline
+            record_model(self.device, pipeline.vae, pipeline.transformer, self.rank)
         process_memory = get_process_gpu_memory(self.local_rank)
         if process_memory is not None:
             logger.info(
@@ -291,6 +295,9 @@ class DiffusionWorker:
             )
             is True
         )
+        if scheduler_output.scheduled_new_reqs and os.getenv("DIT_VAE_METRICS_DIR") and self.rank == 0:
+            for new_req in scheduler_output.scheduled_new_reqs:
+                record_event("assignment", request_id=new_req.sched_req_id, start_ns=time.monotonic_ns())
         if vae_disaggregation_enabled and getattr(self, "rank", 0) == 0:
             for new_req in scheduler_output.scheduled_new_reqs:
                 logger.info("DENOISE_BEGIN req_id=%s ts_ns=%d", new_req.sched_req_id, time.monotonic_ns())
@@ -312,7 +319,9 @@ class DiffusionWorker:
                             raise RuntimeError("VAE task queue is not initialized on reply rank 0.")
                         task.dit_group = getattr(self, "local_rank", 0) // getattr(self.od_config, "num_gpus", 1)
                         if task.latents is not None and task.latents.device.type == "npu":
+                            export_start = time.perf_counter()
                             task.latent_ipc = export_npu_tensor(task.latents)
+                            task.stage_durations["vae_source_export"] = time.perf_counter() - export_start
                             task.latents = None
                         logger.info("DENOISE_END req_id=%s ts_ns=%d", req_output.req_id, time.monotonic_ns())
                         task.submitted_ns = time.monotonic_ns()

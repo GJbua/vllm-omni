@@ -11,14 +11,36 @@ import sys
 import yaml
 
 
-def build_config(layout: str, tp: int, quantization: str, batch: int, wait_ms: float, visible: str | None) -> dict:
+def normalize_layout(layout: str) -> str:
+    layout = layout.lower().removeprefix("disaggregated-")
+    if not re.fullmatch(r"[1-9][0-9]*d1v(?:-nobatch)?|baseline(?:-[1-9][0-9]*)?", layout):
+        raise ValueError("use Nd1v, Nd1v-nobatch, baseline or baseline-N")
+    return layout
+
+
+def build_config(
+    layout: str,
+    tp: int,
+    quantization: str,
+    batch: int,
+    wait_ms: float,
+    visible: str | None,
+    dtype: str = "bfloat16",
+    max_num_seqs: int = 1,
+) -> dict:
+    layout = normalize_layout(layout)
+    if layout.endswith("-nobatch"):
+        layout = layout.removesuffix("-nobatch")
+        batch, wait_ms = 1, 0.0
+    if quantization not in ("int8", "none"):
+        raise ValueError("unsupported quantization")
     match = re.fullmatch(r"([1-9][0-9]*)d1v|baseline(?:-([1-9][0-9]*))?", layout)
     if not match:
         raise ValueError("use Nd1v (e.g. 2d1v), baseline, or baseline-N (e.g. baseline-3)")
     groups = int(match[1] or 1)
     replicas = int(match[2] or 1)
     split = match[1] is not None
-    if tp < 1 or batch < 1 or not math.isfinite(wait_ms) or wait_ms < 0:
+    if tp < 1 or batch < 1 or max_num_seqs < 1 or not math.isfinite(wait_ms) or wait_ms < 0:
         raise ValueError("TP and batch size must be positive, wait must be finite and non-negative")
     count = groups * replicas * tp + int(split)
     if visible is not None:
@@ -35,10 +57,12 @@ def build_config(layout: str, tp: int, quantization: str, batch: int, wait_ms: f
     engine = {
         "model_stage": "diffusion",
         "model_class_name": "QwenImagePipeline",
-        "dtype": "bfloat16",
+        "dtype": dtype,
         "enforce_eager": True,
         "step_execution": True,
-        "max_num_seqs": 1,
+        "max_num_seqs": max_num_seqs,
+        "vae_use_slicing": False,
+        "vae_use_tiling": False,
         "parallel_config": {"tensor_parallel_size": tp},
         "enable_vae_disaggregation": split,
         "dit_group_count": groups,
@@ -59,13 +83,19 @@ def build_config(layout: str, tp: int, quantization: str, batch: int, wait_ms: f
     return {"stage_args": [stage]}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("layout", help="Nd1v for N DiT groups sharing one VAE, or baseline-N for N coupled replicas")
+def deployment_arguments(parser):
     parser.add_argument("--tp", type=int, default=1, help="NPUs per DiT group or coupled replica")
+    parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    parser.add_argument("--max-num-seqs", type=int, default=1)
     parser.add_argument("--quantization", choices=["int8", "none"], default="int8")
     parser.add_argument("--vae-batch-size", type=int, default=4)
     parser.add_argument("--vae-max-wait-ms", type=float, default=5.0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("layout", help="Nd1v, Nd1v-nobatch or baseline-N")
+    deployment_arguments(parser)
     args = parser.parse_args()
     try:
         config = build_config(
@@ -75,6 +105,8 @@ def main():
             args.vae_batch_size,
             args.vae_max_wait_ms,
             os.getenv("ASCEND_RT_VISIBLE_DEVICES"),
+            args.dtype,
+            args.max_num_seqs,
         )
     except ValueError as exc:
         parser.error(str(exc))

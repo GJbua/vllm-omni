@@ -23,6 +23,7 @@ class DiTGroupRouter:
         self.group_capacity = group_capacity
         self.owners: dict[str, int] = {}
         self.pending: dict[str, NewRequestData] = {}
+        self._next_group = 0
         self._cleanup: list[set[str]] = [set() for _ in range(group_count)]
 
     def release(self, req_id: str, *, cleanup: bool = True) -> None:
@@ -38,7 +39,13 @@ class DiTGroupRouter:
         for rid in output.scheduled_cached_reqs.sched_req_ids:
             loads[self.owners[rid]] += 1
         for request in output.scheduled_new_reqs:
-            owner = min(range(self.group_count), key=loads.__getitem__)
+            # At concurrency below the group count a fixed tie-breaker keeps
+            # selecting the lowest IDs. Rotate only among equally idle groups.
+            owner = min(
+                range(self.group_count),
+                key=lambda g: (loads[g], (g - self._next_group) % self.group_count),
+            )
+            self._next_group = (owner + 1) % self.group_count
             loads[owner] += 1
             self.owners[request.sched_req_id] = owner
             self.pending[request.sched_req_id] = request

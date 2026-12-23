@@ -305,7 +305,7 @@ class QwenImagePipeline(nn.Module, QwenImageCFGParallelMixin, DiffusionPipelineP
             self.vae_scale_factor = 2 ** len(temporal_downsample) if temporal_downsample is not None else 8
         else:
             self.vae = DistributedAutoencoderKLQwenImage.from_pretrained(
-                model, subfolder="vae", local_files_only=local_files_only
+                model, subfolder="vae", local_files_only=local_files_only, torch_dtype=od_config.dtype
             ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImageTransformer2DModel)
         self.transformer = QwenImageTransformer2DModel(
