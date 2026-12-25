@@ -48,8 +48,6 @@ from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
-from vllm_omni.diffusion.worker.vae_ipc import export_npu_tensor
-from vllm_omni.diffusion.worker.vae_worker import encode_vae_task
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.profiler import OmniTorchProfilerWrapper, create_omni_profiler
@@ -318,15 +316,9 @@ class DiffusionWorker:
                         if self.vae_task_queue is None:
                             raise RuntimeError("VAE task queue is not initialized on reply rank 0.")
                         task.dit_group = getattr(self, "local_rank", 0) // getattr(self.od_config, "num_gpus", 1)
-                        if task.latents is not None and task.latents.device.type == "npu":
-                            export_start = time.perf_counter()
-                            task.latent_ipc = export_npu_tensor(task.latents)
-                            task.stage_durations["vae_source_export"] = time.perf_counter() - export_start
-                            task.latents = None
                         logger.info("DENOISE_END req_id=%s ts_ns=%d", req_output.req_id, time.monotonic_ns())
-                        task.submitted_ns = time.monotonic_ns()
-                        message = encode_vae_task(task) if task.latent_ipc is not None else task
-                        self.vae_task_queue.put(message)
+                        task.stage_for_queue()
+                        self.vae_task_queue.put(task)
                         logger.info(
                             "VAE_SUBMIT req_id=%s group=%d ts_ns=%d",
                             req_output.req_id,
@@ -771,7 +763,7 @@ class WorkerProc:
 
         load_omni_general_plugins()
         # The control queue and distributed rank are group-local. Keep the
-        # original device namespace across groups for cross-device VAE IPC.
+        # original device namespace so the groups bind distinct local devices.
         worker_proc = WorkerProc(
             od_config,
             gpu_id=rank,
@@ -790,6 +782,11 @@ class WorkerProc:
             }
         )
         worker_proc.worker_busy_loop()
+        if vae_task_queue is not None:
+            # Executor shutdown stops the VAE first. Don't wait for a queue
+            # feeder blocked writing a cancelled CPU payload to a full pipe.
+            vae_task_queue.cancel_join_thread()
+            vae_task_queue.close()
         logger.info(f"Worker {rank}: Shutdown complete.")
 
 

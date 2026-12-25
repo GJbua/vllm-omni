@@ -127,6 +127,7 @@ def plan(a):
                     repeat_id=i,
                     num_dit_workers=n,
                     num_vae_workers=int(split),
+                    latent_transport="cpu" if split else "inline",
                     num_devices=len(ids),
                     images_per_request=a.images_per_request,
                     tp=a.tp,

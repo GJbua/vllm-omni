@@ -4,12 +4,11 @@
 
 from __future__ import annotations
 
-import json
 import multiprocessing as mp
 import os
 import queue
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,7 +18,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.ipc import pack_diffusion_output_shm
 from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
-from vllm_omni.diffusion.worker.vae_ipc import NPUTensorIPC, copy_npu_tensor, ipc_from_wire, ipc_to_wire
+from vllm_omni.diffusion.worker.vae_ipc import VAEDecodeTask
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -31,51 +30,12 @@ logger = init_logger(__name__)
 
 
 @dataclass
-class VAEDecodeTask:
-    """Minimal state needed to decode one Qwen-Image latent."""
-
-    req_id: str
-    latents: torch.Tensor | None
-    height: int
-    width: int
-    output_type: str = "pil"
-    stage_durations: dict[str, float] = field(default_factory=dict)
-    latent_ipc: NPUTensorIPC | None = None
-    dit_group: int = 0
-    submitted_ns: int = 0
-    received_ns: int = 0
-
-
-@dataclass
 class VAEDecodeResult:
     """Result envelope returned from the VAE process to the engine."""
 
     req_id: str
     result: DiffusionOutput | None = None
     error: str | None = None
-
-
-def encode_vae_task(task: VAEDecodeTask) -> str:
-    if task.latents is not None or task.latent_ipc is None:
-        raise ValueError("Only descriptor-only NPU tasks may use the JSON transport.")
-    return json.dumps(
-        {
-            "req_id": task.req_id,
-            "height": task.height,
-            "width": task.width,
-            "output_type": task.output_type,
-            "stage_durations": task.stage_durations,
-            "latent_ipc": ipc_to_wire(task.latent_ipc),
-            "dit_group": task.dit_group,
-            "submitted_ns": task.submitted_ns,
-        }
-    )
-
-
-def decode_vae_task(message: str) -> VAEDecodeTask:
-    data = json.loads(message)
-    payload = ipc_from_wire(data.pop("latent_ipc"))
-    return VAEDecodeTask(latents=None, latent_ipc=payload, **data)
 
 
 class VAEWorkerProc:
@@ -120,7 +80,7 @@ class VAEWorkerProc:
             ).to(self.device)
         vae.use_slicing = bool(self.od_config.vae_use_slicing)
         vae.use_tiling = bool(self.od_config.vae_use_tiling)
-        logger.info("VAE_MODEL_READY device=%s dtype=%s", self.device, vae.dtype)
+        logger.info("VAE_MODEL_READY device=%s dtype=%s latent_transport=cpu", self.device, vae.dtype)
         return vae.eval()
 
     @staticmethod
@@ -142,15 +102,8 @@ class VAEWorkerProc:
 
     def _copy_latents(self, task: VAEDecodeTask) -> torch.Tensor:
         copy_start = time.perf_counter()
-        if task.latent_ipc is not None:
-            # copy_npu_tensor synchronizes the destination before releasing
-            # the imported mapping. A second device barrier is redundant.
-            latents = copy_npu_tensor(task.latent_ipc, self.device, self.vae.dtype)
-        elif task.latents is not None:
-            latents = task.latents.to(device=self.device, dtype=self.vae.dtype)
-            current_omni_platform.synchronize()
-        else:
-            raise ValueError("VAE task has neither latents nor an IPC descriptor.")
+        latents = task.to_device(self.device, self.vae.dtype)
+        task.cpu_latents = None
         task.stage_durations["vae_input_copy"] = time.perf_counter() - copy_start
         logger.info("VAE_LOCAL_COPY_END req_id=%s device=%s ts_ns=%d", task.req_id, self.device, time.monotonic_ns())
         return latents
@@ -211,15 +164,6 @@ class VAEWorkerProc:
                 return tasks, "timeout"
             if task is None:
                 return tasks, "shutdown"
-            if isinstance(task, str):
-                try:
-                    task = decode_vae_task(task)
-                except Exception as exc:
-                    # The normal path parses the descriptor only once.
-                    req_id = json.loads(task)["req_id"]
-                    logger.exception("VAE IPC metadata invalid for req_id=%s", req_id)
-                    self.result_queue.put(VAEDecodeResult(req_id=req_id, error=f"VAE IPC metadata invalid: {exc}"))
-                    continue
             if not isinstance(task, VAEDecodeTask):
                 logger.error("VAE worker received unexpected task type %r", type(task))
                 continue
@@ -253,8 +197,8 @@ class VAEWorkerProc:
 
     def _process_batch(self, tasks: list[VAEDecodeTask], trigger: str) -> None:
         now = time.monotonic_ns()
-        # Collection time after parsing the first descriptor. Includes parsing
-        # subsequent descriptors, excludes waiting for the worker to become idle.
+        # Collection time after receiving the first task, including any
+        # subsequent queue reads. Excludes waiting for the worker to become idle.
         self._formation_ms = (now - tasks[0].received_ns) / 1e6 if tasks[0].received_ns else None
         for task in tasks:
             task.stage_durations["vae_queue_wait"] = (now - task.submitted_ns) / 1e9
@@ -271,8 +215,8 @@ class VAEWorkerProc:
             self._return_output(task, output, 1, trigger)
             return
 
-        # Import each descriptor exactly once. An invalid peer mapping should
-        # fail its request without dropping the other members of the batch.
+        # Validate and upload tasks individually so a malformed payload only
+        # fails its own request.
         ready = []
         for task in tasks:
             try:
@@ -315,10 +259,11 @@ class VAEWorkerProc:
             queue_wait_time_ms=[t.stage_durations["vae_queue_wait"] * 1000 for t in tasks],
             batch_formation_wait_ms=self._formation_ms,
             input_copy_ms=[t.stage_durations["vae_input_copy"] * 1000 for t in tasks],
-            source_export_ms=[
-                t.stage_durations["vae_source_export"] * 1000 if "vae_source_export" in t.stage_durations else None
-                for t in tasks
+            latent_transport="cpu",
+            source_cpu_pack_ms=[
+                t.stage_durations["vae_cpu_pack"] * 1000 if "vae_cpu_pack" in t.stage_durations else None for t in tasks
             ],
+            submit_to_receive_ms=[(t.received_ns - t.submitted_ns) / 1e6 if t.received_ns else None for t in tasks],
         )
 
     def _begin_decode(self, tasks: list[VAEDecodeTask], trigger: str) -> None:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""910B checks: peer IPC, decode parity, independent groups and shared VAE batching.
+"""910B checks: CPU-staged transfer, decode parity, independent groups and shared VAE batching.
 
 Run from the repository root in the real Ascend environment. Both devices must
 be visible to all processes. See vae_disaggregation_p0.md for commands.
@@ -31,44 +31,49 @@ def _latent(args):
     )
 
 
-def _sender(args, tasks, copied, report):
+def _sender(args, tasks, report):
     try:
         import torch_npu  # noqa: F401
 
-        from vllm_omni.diffusion.worker.vae_ipc import export_npu_tensor, ipc_to_wire
+        from vllm_omni.diffusion.worker.vae_ipc import VAEDecodeTask
 
         torch.npu.set_device(args.dit_device)
-        tensor = _latent(args).to(f"npu:{args.dit_device}")
-        payload = export_npu_tensor(tensor)
-        tasks.put(json.dumps(ipc_to_wire(payload)))
-        if not copied.wait(args.timeout):
-            raise TimeoutError("VAE did not finish importing/copying the tensor.")
-        # Keep the exporting process alive until peer use has finished.
-        report.send({"role": "sender", "ok": True})
+        task = VAEDecodeTask("p0-parity", _latent(args).to(f"npu:{args.dit_device}"), args.height, args.width)
+        task.stage_for_queue()
+        tasks.put(task)
+        report.send({"role": "sender", "ok": True, "cpu_pack_s": task.stage_durations["vae_cpu_pack"]})
     except Exception:
         report.send({"role": "sender", "ok": False, "error": traceback.format_exc()})
     finally:
         report.close()
 
 
-def _receiver(args, tasks, copied, report):
+def _receiver(args, tasks, report):
     try:
         import torch_npu  # noqa: F401
 
-        from vllm_omni.diffusion.worker.vae_ipc import copy_npu_tensor, ipc_from_wire
+        from vllm_omni.diffusion.worker.vae_ipc import VAEDecodeTask
 
         torch.npu.set_device(args.vae_device)
         device = torch.device("npu", args.vae_device)
-        payload = ipc_from_wire(json.loads(tasks.get(timeout=args.timeout)))
+        task = tasks.get(timeout=args.timeout)
+        received_ns = time.monotonic_ns()
+        if not isinstance(task, VAEDecodeTask) or task.latents is not None or task.cpu_latents is None:
+            raise RuntimeError("Expected a CPU-staged VAE task")
+        if (task.req_id, task.height, task.width) != ("p0-parity", args.height, args.width):
+            raise RuntimeError("Mismatched VAE task metadata")
         start = time.perf_counter()
-        local = copy_npu_tensor(payload, device, getattr(torch, args.dtype))
-        torch.testing.assert_close(local.cpu(), _latent(args), rtol=0, atol=0)
-        copied.set()
-        metrics = {"ipc_and_copy_s": time.perf_counter() - start}
+        local = task.to_device(device, getattr(torch, args.dtype))
+        metrics = {
+            "input_copy_s": time.perf_counter() - start,
+            "submit_to_receive_s": (received_ns - task.submitted_ns) / 1e9,
+            "latent_bytes": len(task.cpu_latents.data),
+        }
+        torch.testing.assert_close(local.cpu().view(torch.uint8), _latent(args).view(torch.uint8), rtol=0, atol=0)
         if args.mode == "decode":
             from vllm_omni.diffusion.ipc import unpack_diffusion_output_shm
             from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
-            from vllm_omni.diffusion.worker.vae_worker import VAEDecodeTask, VAEWorkerProc
+            from vllm_omni.diffusion.worker.vae_worker import VAEWorkerProc
 
             config = SimpleNamespace(
                 model=args.model,
@@ -79,7 +84,7 @@ def _receiver(args, tasks, copied, report):
             )
             worker = VAEWorkerProc(config, None, None)
             with torch.inference_mode():
-                actual = worker.decode(VAEDecodeTask("p0-parity", local, args.height, args.width)).output
+                actual = worker.decode(task).output
                 # Invoke the existing inline pipeline's decode implementation
                 # without allocating its text encoder or DiT transformer.
                 inline = SimpleNamespace(
@@ -97,21 +102,20 @@ def _receiver(args, tasks, copied, report):
                 # Exercise the actual merge, decode, split and result packing
                 # with distinct rows, independent of denoiser arrival timing.
                 worker.result_queue = queue.Queue()
-                batch = [
-                    VAEDecodeTask(f"parity-{i}", local * (1 + i / args.vae_batch_size), args.height, args.width,
-                                  submitted_ns=time.monotonic_ns())
-                    for i in range(args.vae_batch_size)
-                ]
+                sources = [local * (1 + i / args.vae_batch_size) for i in range(args.vae_batch_size)]
+                batch = [VAEDecodeTask(f"parity-{i}", x, args.height, args.width) for i, x in enumerate(sources)]
+                for member in batch:
+                    member.stage_for_queue()
                 worker._process_batch(batch, "full")
                 errors = []
-                for task in batch:
+                for member, source in zip(batch, sources, strict=True):
                     reply = worker.result_queue.get_nowait()
-                    if reply.req_id != task.req_id or reply.error:
+                    if reply.req_id != member.req_id or reply.error:
                         raise RuntimeError(reply.error or "Batch result order mismatch")
                     batched = unpack_diffusion_output_shm(reply.result).output
                     with torch.inference_mode():
                         reference = QwenImagePipeline._decode_latents(
-                            inline, task.latents, task.height, task.width
+                            inline, source, member.height, member.width
                         ).output.cpu()
                     torch.testing.assert_close(batched, reference, rtol=args.rtol, atol=args.atol)
                     errors.append((batched.float() - reference.float()).abs().max().item())
@@ -120,25 +124,24 @@ def _receiver(args, tasks, copied, report):
     except Exception:
         report.send({"role": "receiver", "ok": False, "error": traceback.format_exc()})
     finally:
-        copied.set()
         report.close()
 
 
 def _run_pair(args):
     ctx = mp.get_context("spawn")
-    tasks, copied = ctx.Queue(), ctx.Event()
+    tasks = ctx.Queue()
     processes, readers = [], []
     try:
         for target in (_sender, _receiver):
             reader, writer = ctx.Pipe(duplex=False)
-            process = ctx.Process(target=target, args=(args, tasks, copied, writer))
+            process = ctx.Process(target=target, args=(args, tasks, writer))
             process.start()
             writer.close()
             processes.append(process)
             readers.append(reader)
         for reader in readers:
             if not reader.poll(args.timeout):
-                raise TimeoutError("Timed out waiting for IPC smoke worker.")
+                raise TimeoutError("Timed out waiting for CPU transfer smoke worker.")
             result = reader.recv()
             print(json.dumps(result), flush=True)
             if not result["ok"]:
@@ -249,7 +252,12 @@ async def _run_overlap(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("ipc", "decode", "overlap"), default="ipc")
+    parser.add_argument(
+        "--mode",
+        choices=("ipc", "decode", "overlap"),
+        default="ipc",
+        help="ipc checks NPU -> CPU -> queue -> CPU -> NPU without peer IPC",
+    )
     parser.add_argument("--model", help="Local Qwen-Image directory or Hugging Face model ID")
     parser.add_argument("--dit-device", type=int, default=0, help="Source device for ipc/decode modes")
     parser.add_argument("--dit-devices", type=int, default=1, help="TP size per DiT group in overlap mode")
@@ -304,6 +312,7 @@ def main():
                 "ASCEND_HOME_PATH": os.getenv("ASCEND_HOME_PATH"),
                 "visible_npus": count,
                 "quantization": args.quantization,
+                "latent_transport": "cpu",
             }
         ),
         flush=True,

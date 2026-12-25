@@ -4,7 +4,7 @@
 
 ## 环境和预检
 
-1. 使用 Linux 单机 8 张 910B。恢复与本分支 vLLM-Omni 0.20.0 配套的 vLLM、vllm-ascend、PyTorch、TorchNPU、CANN 和驱动，加载本机 CANN 环境。容器要能访问分配的设备、驱动库、npu-smi 和足够的 /dev/shm。参见[仓库安装说明](../../docs/getting_started/installation/npu.md)和[现有 IPC 验证说明](../../examples/offline_inference/text_to_image/vae_disaggregation_p0.md)。核对所安装 TorchNPU 版本的跨卡 IPC 支持。
+1. 使用 Linux 单机 8 张 910B。恢复与本分支 vLLM-Omni 0.20.0 配套的 vLLM、vllm-ascend、PyTorch、TorchNPU、CANN 和驱动，加载本机 CANN 环境。容器要能访问分配的设备、驱动库、npu-smi 和足够的 /dev/shm。参见[仓库安装说明](../../docs/getting_started/installation/npu.md)和[CPU 中转验证说明](../../examples/offline_inference/text_to_image/vae_disaggregation_p0.md)。分离部署通过 CPU 传输潜变量，无需 TorchNPU 跨卡 IPC 支持。升级后重启全部服务和 Worker，使用新目录记录本次实验。
 2. 在已配置的昇腾环境内安装当前检出。使用同一份 Qwen-Image 模型目录，包含 transformer、text_encoder、tokenizer、scheduler、vae 及配置。固定模型版本，记录实际 checkpoint 和硬件环境。INT8 默认走未量化权重加载后的在线量化路径。预量化检查点需另行确认格式。
 3. 确认设备独占，停止自己之前启动的服务。不要清理其他任务。使用英文输出的 npu-smi，确认每张 910B 的物理编号对应可见设备列表。避免将设备重编号的容器读数直接当作宿主机读数。
 
@@ -32,7 +32,7 @@ python -m pytest --confcutdir=tests/benchmarks -q tests/benchmarks/test_dit_vae.
 
 ## 首次上机
 
-先在已分配的卡上检查 IPC、固定潜变量解码一致性和小规模真实请求。以下命令使用独立输出目录，短测数据不要混入论文实验。
+先在已分配的卡上检查两卡间的 CPU 中转、固定潜变量解码一致性和小规模真实请求。以下命令使用独立输出目录，短测数据不要混入论文实验。
 
 ```bash
 S=examples/offline_inference/text_to_image/vae_disaggregation_smoke.py
@@ -112,11 +112,12 @@ bash benchmarks/dit_vae/collect_memory.sh 1 > memory.log
 
 ## 实现与计量口径
 
-- 耦合部署由同一 API 入口的 StagePool 轮询完整副本。分离部署由 MultiprocDiffusionExecutor 启动多个独立组和一个 VAE 进程。ModelRunner 与对应 DiT Worker 在同一进程。组内 rank 0 提交 IPC 描述符，DiT 进入下一个请求，原请求在 Engine 中保持 DECODING，收到对应结果后才完成。DiTGroupRouter 在最低负载的组间轮转，同一请求保持原组。
+- 耦合部署由同一 API 入口的 StagePool 轮询完整副本。分离部署由 MultiprocDiffusionExecutor 启动多个独立组和一个 VAE 进程。ModelRunner 与对应 DiT Worker 在同一进程。组内 rank 0 把潜变量同步复制到 CPU，以原始字节、形状、精度和请求元数据提交到共享队列。提交后 DiT 可以接收下一请求，原请求在 Engine 中保持 DECODING，收到对应结果后才完成。VAE 收批后把各潜变量复制到本卡，再拼接、解码和拆分。1024×1024 的单图 BF16 潜变量为 512 KiB，队列积压会增加主机内存占用。DiTGroupRouter 在最低负载的组间轮转，同一请求保持原组。
 - Qwen-Image 的量化配置传给 transformer 的支持层，VAE 不参与 INT8 量化。分离模式的 DiT 只读 VAE 配置。独立 VAE 加载 vae 子目录。两条路径显式指定 VAE dtype，关闭 slicing 和 tiling。启动时核对各进程设备与角色、DiT 参数是否含 INT8、VAE dtype。INT8 张量计数不能证明每层实际使用何种算子。审查量化跳过层、算子和精度仍需上机。
 - HTTP 客户端预热后发起固定数量的异步请求流，每完成一个立即补一个，耗尽请求后排空。并发为在途上限。各模式按相同索引生成相同的短提示词和采样参数。客户端检查返回数量和每条 b64_json 非空。计时包含客户端提交、排队、推理、解码、服务器图片编码、响应下载与 JSON 解析。总吞吐为成功图片数除以该轮完整墙钟时长。延迟分位数只统计成功请求，失败保留错误和耗时。
 - 服务端生成的请求 ID 由响应头回传。按正式请求 ID 精确选择 admission 和批次，排除 dummy、预热与其他轮次。批次键为本轮内的 Worker PID 和 vae_batch_id，混入其他请求、缺漏、重复或批次越界会报错。每个实际解码只写一次。平均批次为图片数除以调用次数。多请求批次比例按批次计，参与组批的请求比例按请求计。
-- VAE 的 batch_start_time、batch_end_time 使用同机 monotonic 纳秒，记录已准备输入到解码结束同步的区间。source_export_ms 包含源端连续化、同步及 IPC 导出，input_copy_ms 包含导入、跨卡复制及同步。queue_wait_time_ms 从提交标记到收批结束，包含积压和收批。batch_formation_wait_ms 从首个描述符解析完成到收批结束，包含后续描述符解析。两项有重叠，不能相加。5 ms 约束主动等待，VAE 忙时队列等待可更长。张量拼接后按一次 decode 处理，并按原始顺序拆回。记录复用线上原有同步边界。
+- `latent_transport` 在分离模式为 `cpu`，耦合模式为 `inline`。`source_cpu_pack_ms` 记录 DiT 端等待源数据就绪、复制到 CPU 和打包的总耗时。`submit_to_receive_ms` 从提交标记到 VAE 取出任务，包含队列传输及积压。`input_copy_ms` 覆盖 CPU 数据恢复和上传到 VAE 卡。三项按请求 ID 顺序记录。旧版 `source_export_ms` 已移除。
+- VAE 的 `batch_start_time`、`batch_end_time` 使用同机 monotonic 纳秒，记录已准备输入到解码结束同步的区间。`queue_wait_time_ms` 从提交标记到收批结束，`batch_formation_wait_ms` 从首个任务取出到收批结束。两项与提交到接收的时间有重叠，不能简单相加。5 ms 预算从 CPU 打包完成、即将入队时开始，限制主动等待。VAE 忙时队列等待可更长。
 - npu-smi 默认每秒读取一轮 910B 的 HBM-Usage(MB)，按驱动二进制容量记录为 MiB。预热排空后单独采 idle 快照。benchmark 仅使用起止均位于正式窗口内的完整读数。system 为同轮参与设备之和，dit_mean 是同轮 DiT 所在卡平均值。峰值均为采样峰值，可能遗漏短时尖峰。微基准的 peak_memory_mib 为 TorchNPU 进程内分配峰值，不能与设备 HBM 或预留内存相加。
 - 微基准复用 VAEWorkerProc 加载、解包、归一化与 decode_prepared。输入提前放在设备上。一次同步计时包含 B 次串行单样本调用或一次 B 样本调用。计时外校验有限值、形状、逐索引误差及实际 decoder 收到的批维，误差阈值用 `--atol` 和 `--rtol` 设置，默认均为 0.05。记录 OOM 后尝试后续批次。速度比使用直接测得的两种总时长的均值之比。
 
@@ -137,6 +138,6 @@ bash benchmarks/dit_vae/collect_memory.sh 1 > memory.log
 ## 排障与上机验收
 
 - 服务启动失败，先看 metadata 下的 server.log、环境、可见卡与端口。自动模式仅绑定 127.0.0.1，默认 PORT=8000。STAGE_INIT_TIMEOUT 和 INIT_TIMEOUT 分别默认 900 和 1800 秒。另有执行器自身的 Worker 初始化超时，检查权重读取、HCCL 和设备互联。
-- IPC 失败时先跑两卡 smoke。确认生产者与消费者使用相同设备编号空间、TorchNPU reducer 签名兼容、源进程存活到复制结束。真实长时间运行还需观察在途潜变量释放、共享内存和退出后的残留进程。自动模式只向自己创建的服务进程及进程组发信号。可用 Ctrl+C 退出。不要按进程名批量终止。
+- 传输失败时先跑两卡 `--mode ipc`。此命令验证 CPU 中转。确认 `latent_transport` 为 `cpu`，核对源卡与 VAE 卡编号、进程版本、主机内存和队列积压。真实长时间运行还需观察在途潜变量释放、共享内存和退出后的残留进程。自动模式只向自己创建的服务进程及进程组发信号。可用 Ctrl+C 退出。不要按进程名批量终止。
 - 分配或批次校验失败时比对原始请求、worker-*.jsonl 和 worker_counts.json。确认启动了当前源码且端口没有其他流量。实际 B=1 也要保留。使用 smoke 的 overlap 模式和时间线核对下一次去噪是否早于上一请求解码完成。
 - HBM 解析失败时查看 memory.log，确认设备编号和最后一列 HBM-Usage 格式，排除其他进程占用。不能用 Memory-Usage 或模型估计值补缺。运行中检查请求超时、失败、客户端 CPU 与网络饱和、各卡使用率。首次完整实验前检查真实 1024 分辨率下的单卡容量、VAE 大批 OOM 行为及批量输出误差。

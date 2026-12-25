@@ -63,8 +63,8 @@ class BackgroundResources:
             for ev in self.wake_events:
                 ev.set()
 
-        # IPC storage belongs to DiT processes. Stop/drain the consumer before
-        # allowing producers to exit and destroy their device allocations.
+        # Give the shared VAE a chance to drain queued CPU payloads before
+        # shutting down the DiT groups.
         if self.vae_task_queue is not None:
             try:
                 self.vae_task_queue.put(None)
@@ -102,8 +102,13 @@ class BackgroundResources:
         for q in (self.vae_task_queue, self.vae_result_queue):
             if q is not None:
                 try:
+                    # The reader is gone. If shutdown interrupted a large CPU
+                    # payload the sentinel's feeder may still be blocked.
+                    if q is self.vae_task_queue:
+                        q.cancel_join_thread()
                     q.close()
-                    q.join_thread()
+                    if q is not self.vae_task_queue:
+                        q.join_thread()
                 except Exception as exc:
                     logger.warning("Failed to close VAE multiprocessing queue: %s", exc)
 

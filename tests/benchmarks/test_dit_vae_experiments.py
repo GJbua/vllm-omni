@@ -40,6 +40,8 @@ def test_plan_compact_and_matched(tmp_path):
     assert engine["vae_device"] == engine["dit_group_count"] == 7
     assert single["stage"]["engine_args"] == dict(engine, vae_batch_size=1, vae_max_wait_ms=0)
     for d in spec["deployments"]:
+        transport = "cpu" if d is split or d is single else "inline"
+        assert all(trial["latent_transport"] == transport for trial in d["trials"])
         cfg = d["stage"]["engine_args"]
         assert cfg["quantization_config"] == "int8"
         assert cfg["dtype"] == "bfloat16" and not cfg["vae_use_slicing"]

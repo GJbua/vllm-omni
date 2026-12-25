@@ -8,23 +8,23 @@ For explicit stage YAML, include both DiT and VAE cards in
 `runtime.devices`; the two default configuration factories now include the VAE.
 
 First record `npu-smi info`, the installed HDK/CANN versions and the Git commit.
-The script reports Torch/TorchNPU versions and visibility. Confirm that the
-installed versions support the [official TorchNPU IPC recipe](https://github.com/Ascend/pytorch/blob/master/docs/zh/developer_notes/memory_management/memory_sharing_ipc.md).
-That document currently requires HDK >= 25.3.RC1 and CANN >= 8.3.RC1; check the
-documentation for your installed TorchNPU release as well.
+The script reports Torch/TorchNPU versions, visibility and `latent_transport=cpu`.
+Restart all workers after upgrading. The CPU queue format replaces the old
+device descriptors and does not require TorchNPU peer IPC support.
 
-## 1. Pure Tensor IPC, two spawned processes and two NPUs
+## 1. CPU transfer, two spawned processes and two NPUs
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1
-python examples/offline_inference/text_to_image/vae_disaggregation_smoke.py --mode ipc
+python examples/offline_inference/text_to_image/vae_disaggregation_smoke.py --mode ipc --height 1024 --width 1024
 ```
 
-Expected: both workers report `ok: true`; the local copy matches the source
-bit-for-bit. The source process stays alive until the receiver finishes using
-the peer storage. Export uses TorchNPU's registered reducer. Import locates
-`storage_device` in the rebuild signature rather than assuming a tuple index.
-An unsupported reducer fails explicitly, without falling back through CPU.
+Both workers should report `ok: true`. The existing `--mode ipc` command now
+checks the CPU path. The sender stages a detached, contiguous CPU snapshot
+and sends its raw bytes, shape, dtype and request metadata through the same
+queue format as serving. The receiver checks the device copy bit-for-bit.
+At 1024 × 1024 the packed BF16 payload contains 524288 bytes per image.
+The sender does not wait for an acknowledgment from the receiving NPU.
 
 ## 2. Fixed-latent decode parity, VAE weights only
 
@@ -33,9 +33,9 @@ python examples/offline_inference/text_to_image/vae_disaggregation_smoke.py \
   --mode decode --model /path/to/Qwen-Image-2512 --height 512 --width 512
 ```
 
-Expected: IPC equality and decode parity pass. This invokes the original
+Check CPU transfer equality and decode parity. This invokes the original
 `QwenImagePipeline._decode_latents` as reference, sharing the same VAE weights,
-dtype, slicing and tiling settings. It isolates the IPC/decode contract and
+dtype, slicing and tiling settings. It isolates the transfer/decode contract and
 does not load a full DiT or validate denoising quality. Report the measured
 maximum error and the supplied tolerances; defaults are `rtol=atol=1e-3`.
 
@@ -63,10 +63,12 @@ Compare device execution intervals across ranks, not merely host log ordering.
 overlap between A's VAE decode and B's DiT work establishes pipeline overlap;
 the script does not claim overlap just because all requests completed.
 
-The P0 path deliberately synchronizes producer readiness and the VAE-local
-copy. Shared IPC storage is released only after that copy completes. Outputs,
-including small tensors below the shared-memory threshold, return on CPU.
-Transport/submit errors fail the corresponding request; process death follows
+The producer waits for device-to-host staging before submission. The 5 ms
+budget (when configured) begins just before Queue.put, so queue transport
+and backlog can consume the available wait. VAE uploads each input to its
+own device after collection. Outputs, including small tensors below the
+shared-memory threshold, return on CPU. Packing errors and malformed
+payloads fail the corresponding request. Process death follows
 the executor's existing failure path. Live-but-stalled worker recovery,
 cancellation of queued VAE tasks and production backpressure remain outside
 this check.
@@ -88,10 +90,11 @@ unquantized path on BF16 weights. Check `groups`, `batch_sizes` and
 testing that a full batch actually mixed requests from different groups.
 A short wait can legitimately produce singleton batches.
 
-## CPU contract/regression tests (full project dependencies required)
+## CPU contract and regression tests
 
 ```bash
-python -m pytest tests/diffusion/test_vae_ipc.py
+python -m pytest --confcutdir=tests/diffusion tests/diffusion/test_vae_ipc.py
+# With full project dependencies
 python -m pytest tests/diffusion/test_diffusion_step_pipeline.py \
-  tests/diffusion/test_diffusion_scheduler.py -m cpu
+  tests/diffusion/test_diffusion_scheduler.py tests/diffusion/test_vae_disaggregation.py -m cpu
 ```

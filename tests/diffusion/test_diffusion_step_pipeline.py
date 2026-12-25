@@ -3,7 +3,6 @@
 """Tests for step-level diffusion execution across runner / worker / executor / engine."""
 
 import contextlib
-import json
 import os
 import queue
 import threading
@@ -15,7 +14,6 @@ import torch
 from pytest_mock import MockerFixture
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
-import vllm_omni.diffusion.worker.vae_worker as vae_worker_module
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
@@ -616,6 +614,10 @@ class TestWorker:
         assert len(submitted) == expected_submissions
         if submitted:
             assert submitted[0] is task
+            assert task.latents is None
+            assert task.cpu_latents is not None
+            assert torch.equal(task.cpu_latents.tensor(), torch.zeros(1, 4, 4))
+            assert task.submitted_ns > 0
 
     def test_vae_submission_error_is_request_local(self):
         worker = object.__new__(DiffusionWorker)
@@ -654,7 +656,7 @@ class TestExecutor:
 
         assert output is expected
 
-    def test_shutdown_stops_vae_before_dit_ipc_owner(self, mocker: MockerFixture):
+    def test_shutdown_stops_vae_before_dit_workers(self, mocker: MockerFixture):
         events = []
         vae = mocker.Mock()
         vae.is_alive.side_effect = [True, False, False]
@@ -670,6 +672,8 @@ class TestExecutor:
         )
         resources()
         assert events == ["vae_stopped", "dit_shutdown"]
+        resources.vae_task_queue.cancel_join_thread.assert_called_once_with()
+        resources.vae_task_queue.join_thread.assert_not_called()
 
     def test_disaggregation_rejects_multiple_dp_replicas(self):
         executor = object.__new__(MultiprocDiffusionExecutor)
@@ -711,22 +715,22 @@ class TestExecutor:
 
 @pytest.mark.cpu
 class TestVAEWorker:
-    def test_bad_ipc_metadata_does_not_poison_next_request(self, mocker: MockerFixture):
+    def test_bad_cpu_payload_does_not_poison_next_request(self):
         worker = object.__new__(VAEWorkerProc)
         worker.task_queue = queue.Queue()
         worker.result_queue = queue.Queue()
-        task = VAEDecodeTask(req_id="good", latents=torch.zeros(1, 4, 4), height=64, width=64)
-        mocker.patch.object(
-            vae_worker_module, "decode_vae_task", side_effect=[RuntimeError("signature mismatch"), task]
-        )
-        mocker.patch.object(current_omni_platform, "synchronize")
-        worker.decode = lambda _: DiffusionOutput(output=torch.zeros(1))
-        worker.task_queue.put(json.dumps({"req_id": "bad"}))
-        worker.task_queue.put(json.dumps({"req_id": "good"}))
+        worker.device = torch.device("cpu")
+        worker.vae = SimpleNamespace(dtype=torch.float32)
+        for rid in ("bad", "good"):
+            task = VAEDecodeTask(rid, torch.zeros(1, 4, 4), 64, 64, output_type="latent")
+            task.stage_for_queue()
+            if rid == "bad":
+                task.cpu_latents.data.pop()
+            worker.task_queue.put(task)
         worker.task_queue.put(None)
         worker.busy_loop()
         failed = worker.result_queue.get_nowait()
-        assert failed.req_id == "bad" and "signature mismatch" in failed.error
+        assert failed.req_id == "bad" and "byte count" in failed.error
         succeeded = worker.result_queue.get_nowait()
         assert succeeded.req_id == "good" and succeeded.error is None
         assert succeeded.result.output.device.type == "cpu"
