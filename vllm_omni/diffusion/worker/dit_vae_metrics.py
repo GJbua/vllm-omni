@@ -3,6 +3,7 @@
 """Opt-in local traces. Each spawned worker owns one append-only file."""
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -15,6 +16,29 @@ def record_event(event: str, **fields) -> None:
     row = dict(event=event, worker_id=pid, **fields)
     with (Path(directory) / f"worker-{pid}.jsonl").open("a", encoding="utf-8") as file:
         file.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def record_startup(phase, device, role, rank=0) -> None:
+    """Best-effort device attribution even when loading fails before record_model."""
+    if not os.getenv("DIT_VAE_METRICS_DIR"):
+        return
+    fields = dict(
+        phase=phase, role=role, rank=rank, local_device=device.index, visible=os.getenv("ASCEND_RT_VISIBLE_DEVICES")
+    )
+    try:
+        if device.type == "npu":
+            import torch
+
+            fields["current_device"] = torch.npu.current_device()
+            fields["free_bytes"], fields["total_bytes"] = torch.npu.mem_get_info(device)
+            fields["peak_allocated_bytes"] = torch.npu.max_memory_allocated(device)
+            fields["peak_reserved_bytes"] = torch.npu.max_memory_reserved(device)
+    except Exception:
+        logging.getLogger(__name__).warning("Cannot read NPU memory during %s", phase, exc_info=True)
+    try:
+        record_event("startup", **fields)
+    except OSError:
+        logging.getLogger(__name__).warning("Cannot record worker startup", exc_info=True)
 
 
 def record_model(device, vae, transformer=None, rank=0) -> None:

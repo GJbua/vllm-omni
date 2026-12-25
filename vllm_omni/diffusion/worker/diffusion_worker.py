@@ -43,10 +43,11 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import pack_diffusion_output_shm
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
+from vllm_omni.diffusion.process_lifecycle import close_queue
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
-from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
+from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model, record_startup
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
@@ -96,8 +97,15 @@ class DiffusionWorker:
         )
         self.profiler: WorkerProfiler | None = self._create_profiler()
         if not skip_load_model:
-            self.load_model(load_format=self.od_config.diffusion_load_format)
-            self.init_lora_manager()
+            role = "dit" if getattr(od_config, "enable_vae_disaggregation", False) else "coupled"
+            record_startup("before_load", self.device, role, self.rank)
+            try:
+                self.load_model(load_format=self.od_config.diffusion_load_format)
+                self.init_lora_manager()
+            except BaseException:
+                record_startup("load_failed", self.device, role, self.rank)
+                raise
+            record_startup("loaded", self.device, role, self.rank)
         logger.info(f"Worker {self.rank}: Initialization complete.")
 
     def init_device(self) -> None:
@@ -254,8 +262,10 @@ class DiffusionWorker:
                 filename = profile_prefix or f"diffusion_rank{self.rank}_{int(time.time())}"
                 profiler.set_trace_filename(filename)
             profiler.start()
+            self._profiling = True
         else:
             profiler.stop()
+            self._profiling = False
 
     def execute_model(self, req: OmniDiffusionRequest, od_config: OmniDiffusionConfig) -> DiffusionOutput:
         """Execute a forward pass by delegating to the model runner."""
@@ -482,6 +492,7 @@ class DiffusionWorker:
     def handle_wake_task(self, task: OmniWakeTask) -> OmniACK:
         from vllm_omni.platforms import current_omni_platform
 
+        barrier_attempted = False
         try:
             if isinstance(task, dict):
                 task = OmniWakeTask(**task)
@@ -490,6 +501,7 @@ class DiffusionWorker:
 
             logger.info(f"[Worker {self.rank}] wake_up logic finished, entering barrier...")
             if torch.distributed.is_initialized():
+                barrier_attempted = True
                 torch.distributed.barrier()
 
             current_omni_platform.synchronize()
@@ -513,7 +525,8 @@ class DiffusionWorker:
             )
         except Exception as e:
             logger.error(f"Wake-up failed on Rank {self.rank}: {e}", exc_info=True)
-            if torch.distributed.is_initialized():
+            # Match healthy peers only if this rank failed before the barrier.
+            if not barrier_attempted and torch.distributed.is_initialized():
                 try:
                     torch.distributed.barrier()
                 except Exception:
@@ -537,7 +550,11 @@ class DiffusionWorker:
 
     def shutdown(self) -> None:
         """Shutdown the worker and cleanup distributed environment."""
-        destroy_distributed_env()
+        try:
+            if getattr(self, "_profiling", False):
+                self.profile(is_start=False)
+        finally:
+            destroy_distributed_env()
 
 
 class CustomPipelineWorkerExtension:
@@ -584,9 +601,6 @@ class WorkerProc:
         self.gpu_id = gpu_id
         self.group_id = group_id
         self.wake_event = wake_event
-
-        # Inter-process Communication
-        self.context = zmq.Context(io_threads=2)
 
         # Initialize MessageQueue reader from handle
         self.mq = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
@@ -684,7 +698,7 @@ class WorkerProc:
             msg = None
             try:
                 msg = self.mq.dequeue(timeout=1.0)
-            except Exception:
+            except (TimeoutError, zmq.Again):
                 if self.wake_event and self.wake_event.is_set():
                     self.wake_event.clear()
                     logger.info(f"Worker {self.gpu_id} caught OOB POKE, forcing wake-up sequence.")
@@ -740,11 +754,6 @@ class WorkerProc:
                     continue
 
         logger.info("event loop terminated.")
-        try:
-            self.worker.shutdown()
-        except Exception as exc:
-            logger.warning("Worker %s: Shutdown encountered an error: %s", self.gpu_id, exc)
-        self.context.term()
 
     @staticmethod
     def worker_main(
@@ -761,33 +770,47 @@ class WorkerProc:
         """Worker initialization and execution loops."""
         from vllm_omni.plugins import load_omni_general_plugins
 
-        load_omni_general_plugins()
-        # The control queue and distributed rank are group-local. Keep the
-        # original device namespace so the groups bind distinct local devices.
-        worker_proc = WorkerProc(
-            od_config,
-            gpu_id=rank,
-            group_id=group_id,
-            broadcast_handle=broadcast_handle,
-            wake_event=wake_event,
-            worker_extension_cls=worker_extension_cls,
-            custom_pipeline_args=custom_pipeline_args,
-            vae_task_queue=vae_task_queue,
-        )
-        logger.info(f"Worker {rank}: Scheduler loop started.")
-        pipe_writer.send(
-            {
-                "status": "ready",
-                "result_handle": worker_proc.result_mq_handle if rank == 0 else None,
-            }
-        )
-        worker_proc.worker_busy_loop()
-        if vae_task_queue is not None:
-            # Executor shutdown stops the VAE first. Don't wait for a queue
-            # feeder blocked writing a cancelled CPU payload to a full pipe.
-            vae_task_queue.cancel_join_thread()
-            vae_task_queue.close()
-        logger.info(f"Worker {rank}: Shutdown complete.")
+        worker_proc = None
+        try:
+            with pipe_writer:
+                try:
+                    load_omni_general_plugins()
+                    worker_proc = WorkerProc(
+                        od_config,
+                        gpu_id=rank,
+                        group_id=group_id,
+                        broadcast_handle=broadcast_handle,
+                        wake_event=wake_event,
+                        worker_extension_cls=worker_extension_cls,
+                        custom_pipeline_args=custom_pipeline_args,
+                        vae_task_queue=vae_task_queue,
+                    )
+                except Exception as exc:
+                    logger.exception("DiT group %d rank %d initialization failed", group_id, rank)
+                    try:
+                        pipe_writer.send({"status": "error", "error": str(exc)})
+                    except OSError:
+                        pass
+                    raise
+                pipe_writer.send(
+                    {
+                        "status": "ready",
+                        "result_handle": worker_proc.result_mq_handle if rank == 0 else None,
+                    }
+                )
+            worker_proc.worker_busy_loop()
+        finally:
+            # No reader is guaranteed to remain for a partially written CPU payload.
+            close_queue(vae_task_queue)
+            try:
+                if worker_proc is None:
+                    # Model construction may already have initialized HCCL.
+                    destroy_distributed_env()
+                else:
+                    worker_proc.worker.shutdown()
+            except Exception:
+                logger.exception("DiT group %d rank %d distributed cleanup failed", group_id, rank)
+            logger.info("DiT group %d rank %d shutdown complete", group_id, rank)
 
 
 class WorkerWrapperBase:

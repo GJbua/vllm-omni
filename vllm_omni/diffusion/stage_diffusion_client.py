@@ -20,6 +20,7 @@ import zmq
 from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.diffusion.process_lifecycle import reap_processes
 from vllm_omni.diffusion.stage_diffusion_proc import (
     StageDiffusionProc,
     complete_diffusion_handshake,
@@ -29,7 +30,7 @@ from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
     OmniMsgpackEncoder,
 )
-from vllm_omni.engine.stage_init_utils import StageMetadata, terminate_alive_proc
+from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
@@ -80,7 +81,15 @@ class StageDiffusionClient:
         # Spawn StageDiffusionProc subprocess and wait for READY.
         proc, handshake_address, request_address, response_address = spawn_diffusion_proc(model, od_config)
         complete_diffusion_handshake(proc, handshake_address, stage_init_timeout)
-        self._initialize_client(metadata, request_address, response_address, proc=proc, batch_size=batch_size)
+        try:
+            self._initialize_client(metadata, request_address, response_address, proc=proc, batch_size=batch_size)
+        except BaseException:
+            try:
+                reap_processes([proc], grace=0, terminate_timeout=22)
+            finally:
+                if hasattr(self, "_zmq_ctx"):
+                    self._zmq_ctx.destroy(linger=0)
+            raise
 
     @classmethod
     def from_addresses(
@@ -94,13 +103,12 @@ class StageDiffusionClient:
     ) -> StageDiffusionClient:
         """Create a client for an already-running diffusion subprocess."""
         client = cls.__new__(cls)
-        client._initialize_client(
-            metadata,
-            request_address,
-            response_address,
-            proc=proc,
-            batch_size=batch_size,
-        )
+        try:
+            client._initialize_client(metadata, request_address, response_address, proc=proc, batch_size=batch_size)
+        except BaseException:
+            if hasattr(client, "_zmq_ctx"):
+                client._zmq_ctx.destroy(linger=0)
+            raise
         return client
 
     def _initialize_client(
@@ -491,17 +499,32 @@ class StageDiffusionClient:
                 f"Stage-{self.stage_id} diffusion subprocess is not alive (exit code: {self._proc.exitcode})."
             )
 
-    def shutdown(self) -> None:
+    def _request_shutdown(self) -> None:
+        if self._shutting_down:
+            return
         self._shutting_down = True
         try:
-            self._request_socket.send(self._encoder.encode({"type": "shutdown"}))
+            self._request_socket.send(self._encoder.encode({"type": "shutdown"}), flags=zmq.NOBLOCK)
         except Exception:
-            pass
+            logger.warning("Cannot send diffusion stage shutdown", exc_info=True)
 
-        if self._owns_process and self._proc is not None and self._proc.is_alive():
-            self._proc.join(timeout=10)
-            terminate_alive_proc(self._proc)
+    @staticmethod
+    def reap_replicas(clients) -> None:
+        """Fan out on the socket owner thread before waiting for any replica."""
+        local = [c for c in clients if isinstance(c, StageDiffusionClient) and c._owns_process]
+        if len(local) > 1:
+            for client in local:
+                client._request_shutdown()
+            try:
+                reap_processes([c._proc for c in local], grace=27)
+            except Exception:
+                logger.exception("Stage cleanup incomplete, retrying in individual shutdown")
 
-        self._request_socket.close(linger=0)
-        self._response_socket.close(linger=0)
-        self._zmq_ctx.term()
+    def shutdown(self) -> None:
+        self._request_shutdown()
+        try:
+            if self._owns_process and self._proc is not None and self._proc.is_alive():
+                reap_processes([self._proc], grace=27)
+        finally:
+            if not self._zmq_ctx.closed:
+                self._zmq_ctx.destroy(linger=0)

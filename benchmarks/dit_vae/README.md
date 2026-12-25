@@ -48,6 +48,28 @@ bash "$D/run_experiments.sh" --experiment micro --batch-sizes 1 2 --micro-warmup
 
 检查上面小规模测试中每组的 Worker PID、设备、INT8 张量计数、VAE dtype、输出数量和请求 ID。若短测过短导致无完整 HBM 快照，可缩短采样间隔或仅在连通测试加 `--no-memory`。确认卡上可以装下单个完整模型，再扩展到 8 卡。
 
+## 连续切换部署与退出检查
+
+在仓库根目录设置好上文的 MODEL、D 和可见设备后，先让三卡连续切换三种部署。使用新的输出目录。每种部署只启动一次服务。短测保留 HBM 监测，便于检查退出后的资源回收。
+
+```bash
+SHORT="$D/results/switch-$(date +%Y%m%d-%H%M%S)"
+bash "$D/run_experiments.sh" --experiment e2e --devices 0,1,2 \
+  --modes baseline-2 2d1v baseline-3 --tp 1 --quantization int8 \
+  --concurrency 4 --warmup 3 --requests 6 --repeats 1 --steps 3 \
+  --height 1024 --width 1024 --sample-interval 0.5 --output-dir "$SHORT"
+cat "$SHORT"/metadata/*/*/lifecycle.json
+grep -En 'OOB POKE|recovery-task|cumem allocator|out of memory' "$SHORT"/metadata/*/*/server.log
+```
+
+三轮均须成功，三个 lifecycle.json 均应为 `released`，`remaining` 应为空。若出现 `escalations`，先检查对应 server.log 中的退出路径。核对 workers.json 中的可见设备与 PID，另用 npu-smi 确认容器与宿主机设备编号。验收后再用新目录跑八卡。
+
+每个部署的 metadata 子目录保存 before-start.log、after-stop.log、异常时的 on-error.log 以及 lifecycle.json。退出时先向服务主进程请求结束，再检查本次创建的 Linux 会话，必要时向仍属于该会话的进程组发送 SIGTERM 和 SIGKILL。已知 Worker 如果离开本会话，只报告并阻止下一部署。不会按设备表或进程名清理其他任务。
+
+在线实验默认用启动前各参与卡的 HBM 读数作基线。退出后最多等待约 30 秒，若任一卡仍高出 1024 MiB 以上则停止切换。这是诊断容差，不能据此判定泄漏。使用 `--no-memory` 时仍检查进程。相同代码及实验条件下，`--resume` 会先复查同一输出目录中未确认释放的会话，只读检查历史 PID。
+
+启动失败时查看 worker-*.jsonl 中的 startup 事件。比较 local_device、visible、current_device、加载前后的设备可用字节和当前进程 PyTorch 分配及预留峰值。结合 npu-smi 的进程表区分既有占用、重复绑卡和加载期峰值。进程分配峰值与设备级已用 HBM 的时间点和统计范围不同，不能直接相减当作泄漏量。
+
 ## 一键运行与压缩规模
 
 ```bash

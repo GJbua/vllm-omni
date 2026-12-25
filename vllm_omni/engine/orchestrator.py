@@ -1088,5 +1088,9 @@ class Orchestrator:
         total = sum(pool.num_replicas for pool in self.stage_pools)
         logger.info("[Orchestrator] Shutting down all %d client(s)", total)
         for pool in self.stage_pools:
+            if pool.num_replicas > 1 and pool.stage_type == "diffusion":
+                from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
+
+                StageDiffusionClient.reap_replicas(pool.clients)
             for replica_id in range(pool.num_replicas):
                 pool.shutdown_replica(replica_id)

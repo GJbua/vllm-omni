@@ -4,10 +4,12 @@ import copy
 import math
 import multiprocessing as mp
 import multiprocessing.connection
+import queue
 import threading
 import time
 import weakref
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +21,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.diffusion.data import SHUTDOWN_MESSAGE, DiffusionOutput
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.ipc import unpack_diffusion_output_shm
+from vllm_omni.diffusion.process_lifecycle import close_queue, reap_processes
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker import WorkerProc
 from vllm_omni.diffusion.worker.vae_worker import VAEDecodeResult, VAEWorkerProc
@@ -57,60 +60,50 @@ class BackgroundResources:
     vae_process: mp.Process | None = None
     extra_broadcasts: list[MessageQueue] = field(default_factory=list)
 
-    def __call__(self):
-        """Clean up background resources."""
-        if self.wake_events:
-            for ev in self.wake_events:
-                ev.set()
+    writers: dict[int, threading.Lock] = field(default_factory=dict)
+    _done: bool = False
 
-        # Give the shared VAE a chance to drain queued CPU payloads before
-        # shutting down the DiT groups.
+    def __call__(self):
+        if self._done:
+            return
+        try:
+            self._signal_shutdown()
+        finally:
+            # Signal every group before waiting, including workers still loading.
+            # Keep references intact if verification fails so shutdown can retry.
+            processes = list(self.processes or [])
+            if self.vae_process is not None and self.vae_process not in processes:
+                processes.append(self.vae_process)
+            reap_processes(processes)
+            close_queue(self.vae_task_queue)
+            close_queue(self.vae_result_queue)
+            self.broadcast_mq = self.result_mq = None
+            self.extra_broadcasts.clear()
+            self._done = True
+
+    def _signal_shutdown(self):
+        # wake_events are exclusively for sleep recovery. A dequeue timeout
+        # after an OOB poke would run CuMem wake_up instead of shutting down.
         if self.vae_task_queue is not None:
             try:
-                self.vae_task_queue.put(None)
-            except Exception as exc:
-                logger.warning("Failed to send VAE shutdown sentinel: %s", exc)
-        if self.vae_process is not None and self.vae_process.is_alive():
-            self.vae_process.join(30)
-            if self.vae_process.is_alive():
-                logger.warning("Terminating VAE worker after drain timeout")
-                self.vae_process.terminate()
-                self.vae_process.join(30)
+                self.vae_task_queue.put_nowait(None)
+            except Exception:
+                logger.exception("Failed to send VAE shutdown sentinel")
 
+        deadline = time.monotonic() + 1.0
         for broadcast in (self.broadcast_mq, *self.extra_broadcasts):
-            if broadcast is None:
-                continue
-            try:
-                # Each group has a broadcast queue. All ranks see the sentinel.
-                broadcast.enqueue(SHUTDOWN_MESSAGE, timeout=1.0)
-            except Exception as exc:
-                logger.warning("Failed to send shutdown signal: %s", exc)
-        self.broadcast_mq = None
-        self.result_mq = None
-        self.extra_broadcasts.clear()
-
-        if self.processes:
-            for proc in self.processes:
-                if not proc.is_alive():
+            if broadcast is not None:
+                lock = self.writers.get(id(broadcast))
+                if lock and not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                    logger.warning("Diffusion broadcast writer is blocked, skipping shutdown message")
                     continue
-                proc.join(30)
-                if proc.is_alive():
-                    logger.warning("Terminating diffusion worker %s after timeout", proc.name)
-                    proc.terminate()
-                    proc.join(30)
-
-        for q in (self.vae_task_queue, self.vae_result_queue):
-            if q is not None:
                 try:
-                    # The reader is gone. If shutdown interrupted a large CPU
-                    # payload the sentinel's feeder may still be blocked.
-                    if q is self.vae_task_queue:
-                        q.cancel_join_thread()
-                    q.close()
-                    if q is not self.vae_task_queue:
-                        q.join_thread()
-                except Exception as exc:
-                    logger.warning("Failed to close VAE multiprocessing queue: %s", exc)
+                    broadcast.enqueue(SHUTDOWN_MESSAGE, timeout=max(0.001, deadline - time.monotonic()))
+                except Exception:
+                    logger.exception("Failed to send diffusion shutdown message")
+                finally:
+                    if lock:
+                        lock.release()
 
 
 class MultiprocDiffusionExecutor(DiffusionExecutor):
@@ -131,16 +124,17 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         self._broadcast_mq = None
         self._result_mq = None
         self._dit_channels: list[_DiTChannel] = []
-        extra_broadcasts = []
+        self._shutdown_lock = threading.RLock()
+        self.resources = BackgroundResources(num_workers=num_workers, processes=self._processes)
+        self._finalizer = weakref.finalize(self, self.resources)
 
         try:
             self.dit_group_count = getattr(self.od_config, "dit_group_count", 1)
             if getattr(self.od_config, "enable_vae_disaggregation", False) is True:
                 self._validate_vae_disaggregation_config()
-                self._vae_task_queue = mp.Queue()
-                self._vae_result_queue = mp.Queue()
+                self._vae_task_queue = self.resources.vae_task_queue = mp.Queue()
+                self._vae_result_queue = self.resources.vae_result_queue = mp.Queue()
                 self._vae_process = self._launch_vae_worker()
-                self._processes.append(self._vae_process)
             elif self.dit_group_count != 1:
                 raise ValueError("Multiple DiT groups require enable_vae_disaggregation=True.")
 
@@ -153,48 +147,27 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
                 events = [mp.Event() for _ in range(num_workers)]
                 self.wake_events.extend(events)
                 broadcast = self._init_broadcast_queue(num_workers)
+                self.resources.writers[id(broadcast)] = threading.Lock()
                 if group_id:
-                    extra_broadcasts.append(broadcast)
+                    self.resources.extra_broadcasts.append(broadcast)
                 else:
-                    self._broadcast_mq = broadcast
-                processes, result_handle = self._launch_workers(
+                    self._broadcast_mq = self.resources.broadcast_mq = broadcast
+                result_handle = self._launch_workers(
                     broadcast.export_handle(), events, self._vae_task_queue, group_id, group_config
                 )
-                self._processes.extend(processes)
                 result = self._init_result_queue(result_handle)
                 if result is None:
                     raise RuntimeError(f"No reply channel for DiT group {group_id}.")
                 if group_id == 0:
                     self._result_mq = result
                 self._dit_channels.append(_DiTChannel(broadcast, result))
-        except Exception:
-            BackgroundResources(
-                broadcast_mq=self._broadcast_mq,
-                extra_broadcasts=extra_broadcasts,
-                result_mq=self._result_mq,
-                num_workers=num_workers,
-                processes=self._processes,
-                wake_events=self.wake_events,
-                vae_task_queue=self._vae_task_queue,
-                vae_result_queue=self._vae_result_queue,
-                vae_process=self._vae_process,
-            )()
+            self.start_worker_monitor()
+        except BaseException:
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception("Failed to clean up partially initialized diffusion executor")
             raise
-
-        self.resources = BackgroundResources(
-            broadcast_mq=self._broadcast_mq,
-            extra_broadcasts=extra_broadcasts,
-            result_mq=self._result_mq,
-            num_workers=num_workers,
-            processes=self._processes,
-            wake_events=self.wake_events,
-            vae_task_queue=self._vae_task_queue,
-            vae_result_queue=self._vae_result_queue,
-            vae_process=self._vae_process,
-        )
-        self._finalizer = weakref.finalize(self, self.resources)
-
-        self.start_worker_monitor()
 
     def _validate_vae_disaggregation_config(self) -> None:
         if not getattr(self.od_config, "step_execution", False):
@@ -254,33 +227,23 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
             name="VAEWorker-0",
             daemon=True,
         )
-        try:
-            process.start()
-        except Exception:
-            ready_reader.close()
-            ready_writer.close()
-            raise
-        ready_writer.close()
-        if not ready_reader.poll(300):
-            ready_reader.close()
-            process.terminate()
-            process.join(30)
-            raise TimeoutError("VAE worker initialization timed out after 300 seconds.")
-        try:
-            ready = ready_reader.recv()
-        except EOFError as exc:
-            process.join(30)
-            if process.is_alive():
-                process.terminate()
-                process.join(30)
-            raise RuntimeError("VAE worker exited before reporting ready.") from exc
-        finally:
-            ready_reader.close()
+        self._processes.append(process)
+        with ready_reader:
+            with ready_writer:
+                process.start()
+            # Only the VAE writes results. On CPython an unused parent writer
+            # prevents EOF if the child dies partway through a Queue frame.
+            # get(timeout=...) alone only times out before the frame starts.
+            writer = getattr(self._vae_result_queue, "_writer", None)
+            if writer is not None:
+                writer.close()
+            if not ready_reader.poll(300):
+                raise TimeoutError("VAE worker initialization timed out after 300 seconds.")
+            try:
+                ready = ready_reader.recv()
+            except EOFError as exc:
+                raise RuntimeError(f"VAE worker pid={process.pid} exited before reporting ready.") from exc
         if ready.get("status") != "ready":
-            process.join(30)
-            if process.is_alive():
-                process.terminate()
-                process.join(30)
             raise RuntimeError(f"VAE worker initialization failed: {ready.get('error', 'unknown error')}")
         logger.info("Standalone VAE worker is ready on device %s", self.od_config.vae_device)
         return process
@@ -303,6 +266,18 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
             raise RuntimeError("DiffusionExecutor is closed.")
         if self._result_mq is None:
             raise RuntimeError("Result queue not initialized")
+
+    def _enqueue(self, broadcast, message) -> None:
+        # A MessageQueue supports only one writer at a time, including shutdown.
+        self._ensure_open()
+        resources = getattr(self, "resources", None)
+        if resources is None:
+            self._ensure_open()
+            broadcast.enqueue(message)
+            return
+        with resources.writers[id(broadcast)]:
+            self._ensure_open()
+            broadcast.enqueue(message, timeout=_DEQUEUE_TIMEOUT_S)
 
     def _dequeue_one_with_failure_polling(self, deadline: float | None, method: str, result_mq=None) -> Any:
         """Block until one result message, polling ``is_failed`` between chunk timeouts."""
@@ -330,86 +305,49 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         )
 
         num_gpus = od_config.num_gpus
-        processes = []
-
-        # Extract worker_extension_cls and custom_pipeline_args from od_config
-        worker_extension_cls = od_config.worker_extension_cls
-        custom_pipeline_args = getattr(od_config, "custom_pipeline_args", None)
-
-        # Launch all worker processes
-        scheduler_pipe_readers = []
-        scheduler_pipe_writers = []
-
-        for i in range(num_gpus):
-            reader, writer = mp.Pipe(duplex=False)
-            scheduler_pipe_writers.append(writer)
-            process = mp.Process(
-                target=WorkerProc.worker_main,
-                args=(
-                    i,  # rank
-                    od_config,
-                    writer,
-                    broadcast_handle,
-                    wake_events[i],
-                    worker_extension_cls,
-                    custom_pipeline_args,
-                    vae_task_queue if i == 0 else None,
-                    group_id,
-                ),
-                name=f"DiffusionWorker-{group_id}-{i}",
-                daemon=True,
-            )
-            scheduler_pipe_readers.append(reader)
-            try:
-                process.start()
-            except Exception:
-                for started_process in processes:
-                    if started_process.is_alive():
-                        started_process.terminate()
-                    started_process.join(30)
-                for pipe in (*scheduler_pipe_readers, *scheduler_pipe_writers):
-                    pipe.close()
-                raise
-            processes.append(process)
-
-        # Wait for all workers to be ready
-        scheduler_infos = []
         result_handle = None
-        for writer in scheduler_pipe_writers:
-            writer.close()
+        with ExitStack() as pipes:
+            pending = {}
+            for i in range(num_gpus):
+                reader, writer = mp.Pipe(duplex=False)
+                pending[pipes.enter_context(reader)] = i
+                with writer:
+                    process = mp.Process(
+                        target=WorkerProc.worker_main,
+                        args=(
+                            i,
+                            od_config,
+                            writer,
+                            broadcast_handle,
+                            wake_events[i],
+                            od_config.worker_extension_cls,
+                            getattr(od_config, "custom_pipeline_args", None),
+                            vae_task_queue if i == 0 else None,
+                            group_id,
+                        ),
+                        name=f"DiffusionWorker-{group_id}-{i}",
+                        daemon=True,
+                    )
+                    self._processes.append(process)
+                    process.start()
 
-        try:
-            for i, reader in enumerate(scheduler_pipe_readers):
-                try:
-                    if self.vae_disaggregation_enabled and not reader.poll(300):
-                        raise TimeoutError(f"DiT rank {i} initialization timed out after 300 seconds.")
-                    data = reader.recv()
-                except EOFError:
-                    logger.error(f"Rank {i} scheduler is dead. Please check if there are relevant logs.")
-                    processes[i].join(30)
-                    logger.error(f"Exit code: {processes[i].exitcode}")
-                    raise
-
-                if data["status"] != "ready":
-                    raise RuntimeError("Initialization failed. Please see the error messages above.")
-
-                if i == 0:
-                    result_handle = data.get("result_handle")
-
-                scheduler_infos.append(data)
-        except Exception:
-            for process in processes:
-                if process.is_alive():
-                    process.terminate()
-                process.join(30)
-            raise
-        finally:
-            for reader in scheduler_pipe_readers:
-                reader.close()
-
-        logger.debug("All workers are ready")
-
-        return processes, result_handle
+            # An OOM on any rank can leave its peers waiting in a collective.
+            deadline = time.monotonic() + (300 if self.vae_disaggregation_enabled else 900)
+            while pending:
+                ready = multiprocessing.connection.wait(pending, timeout=max(0, deadline - time.monotonic()))
+                if not ready:
+                    raise TimeoutError(f"DiT group {group_id} initialization timed out, ranks={list(pending.values())}")
+                for reader in ready:
+                    rank = pending.pop(reader)
+                    try:
+                        data = reader.recv()
+                    except EOFError as exc:
+                        raise RuntimeError(f"DiT group {group_id} rank {rank} exited during initialization") from exc
+                    if data["status"] != "ready":
+                        raise RuntimeError(f"DiT group {group_id} rank {rank} failed: {data.get('error')}")
+                    if rank == 0:
+                        result_handle = data.get("result_handle")
+        return result_handle
 
     def start_worker_monitor(self) -> None:
         # Monitors worker process liveness. If any die unexpectedly,
@@ -419,29 +357,29 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         if not sentinels:
             return
 
+        ref = weakref.ref(self)
+
+        # Do not keep the executor alive just by waiting on its sentinels.
         def _monitor() -> None:
             try:
                 finished = multiprocessing.connection.wait(sentinels)
             except OSError:
                 return
-
-            if self._closed:
+            executor = ref()
+            if executor is None:
                 return
+            with executor._shutdown_lock:
+                if executor._closed:
+                    return
+                dead = [p.name for p in executor._processes if p.sentinel in finished]
+                logger.error("Diffusion worker(s) died unexpectedly: %s", dead)
+                executor.is_failed = True
+                try:
+                    executor.shutdown()
+                except Exception:
+                    logger.exception("Failed to reap diffusion workers after worker death")
 
-            dead = [p.name for p in self._processes if p.sentinel in finished]
-            if dead:
-                logger.error(
-                    "Diffusion worker(s) died unexpectedly: %s",
-                    dead,
-                )
-                self.is_failed = True
-                vae_result_queue = getattr(self, "_vae_result_queue", None)
-                if vae_result_queue is not None:
-                    vae_result_queue.put(None)
-
-            self.shutdown()
-
-            for cb in self._failure_callbacks:
+            for cb in executor._failure_callbacks:
                 try:
                     cb()
                 except Exception:
@@ -469,8 +407,8 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         }
 
         try:
-            self._broadcast_mq.enqueue(rpc_request)
-            response = self._result_mq.dequeue()
+            self._enqueue(self._broadcast_mq, rpc_request)
+            response = self._dequeue_one_with_failure_polling(None, "generate")
 
             try:
                 unpack_diffusion_output_shm(response)
@@ -597,7 +535,7 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
 
         try:
             # Broadcast RPC request to all workers via unified message queue
-            self._broadcast_mq.enqueue(rpc_request)
+            self._enqueue(self._broadcast_mq, rpc_request)
 
             # Only rank 0 has a result_mq, so we always expect exactly 1 response
             num_responses = 1
@@ -632,7 +570,7 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
             raise TimeoutError(f"DiT group {group_id} is busy.")
         try:
             self._ensure_open()
-            channel.broadcast.enqueue(message)
+            self._enqueue(channel.broadcast, message)
             reply = self._dequeue_one_with_failure_polling(deadline, message["method"], channel.result)
             if isinstance(reply, dict) and reply.get("status") == "error":
                 raise RuntimeError(f"DiT group {group_id} failed: {reply.get('error')}")
@@ -655,9 +593,22 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         return getattr(self, "_vae_result_queue", None) is not None
 
     def get_vae_result(self, timeout: float | None = None) -> VAEDecodeResult | None:
-        if self._vae_result_queue is None:
+        results = self._vae_result_queue
+        if results is None:
+            if self._closed:
+                return None
             raise RuntimeError("VAE result queue is not initialized.")
-        result = self._vae_result_queue.get(timeout=timeout)
+        # An abruptly killed producer cannot send a sentinel. Also cover
+        # synchronous warmup, which normally has no caller-supplied timeout.
+        while True:
+            try:
+                result = results.get(timeout=1.0 if timeout is None else timeout)
+                break
+            except queue.Empty:
+                if self.is_failed or self._vae_result_queue is None:
+                    return None
+                if timeout is not None:
+                    raise
         if result is None:
             return None
         if not isinstance(result, VAEDecodeResult):
@@ -667,15 +618,19 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         return result
 
     def shutdown(self) -> None:
-        self._closed = True
-        try:
-            self._finalizer()
-        finally:
+        with self._shutdown_lock:
+            self._closed = True
+            if self.resources is None:
+                return
+            # Calling a weakref.finalize consumes it even when cleanup raises.
+            # Run the callable directly and disarm the GC fallback only on success.
+            self.resources()
+            self._finalizer.detach()
             self._broadcast_mq = None
             self._result_mq = None
             self._vae_task_queue = None
             self._vae_result_queue = None
             self._vae_process = None
-            self._dit_channels = []
+            self._dit_channels.clear()
             self.resources = None
-            self._processes = []
+            self._processes.clear()

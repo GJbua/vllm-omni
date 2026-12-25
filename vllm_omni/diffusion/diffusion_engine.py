@@ -96,33 +96,35 @@ class DiffusionEngine:
         )
 
         executor_class = DiffusionExecutor.get_class(od_config)
-        self.executor = executor_class(od_config)
+        self._close_lock = threading.RLock()
+        self._closing = self._closed = False
+        self._collector_stop = threading.Event()
         self.step_execution = bool(getattr(od_config, "step_execution", False))
         self.scheduler: SchedulerInterface = scheduler or (
             StepScheduler() if self.step_execution else RequestScheduler()
         )
-        self.scheduler.initialize(od_config)
-        if self.scheduler.max_num_running_reqs > 1 and not self.step_execution:
-            max_num_seqs = self.scheduler.max_num_running_reqs
-            self.scheduler.max_num_running_reqs = 1
-            logger.warning(f"Non-stepwise-execution does not support max-num-seqs={max_num_seqs}, set it to 1.")
         self.main_loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: threading.Event | None = None
         self._loop_started = False
-        self._init_lock = asyncio.Lock()
         self._rpc_lock = threading.RLock()
         self._cv = threading.Condition(self._rpc_lock)
         self._out_queue: dict[str, asyncio.Future] = {}
         self.abort_queue: queue.Queue[str] = queue.Queue()
-        self.execute_fn = self.executor.execute_step if self.step_execution else self.executor.execute_request
-        self.vae_disaggregation_enabled = self.executor.vae_disaggregation_enabled is True
         self.vae_result_collector_thread: threading.Thread | None = None
         self._pending_vae_results: dict[str, VAEDecodeResult] = {}
         self._vae_terminal_error: str | None = None
         self._dit_router: DiTGroupRouter | None = None
         self._extra_worker_threads: list[threading.Thread] = []
 
+        self.executor = executor_class(od_config)
         try:
+            self.scheduler.initialize(od_config)
+            if self.scheduler.max_num_running_reqs > 1 and not self.step_execution:
+                max_num_seqs = self.scheduler.max_num_running_reqs
+                self.scheduler.max_num_running_reqs = 1
+                logger.warning(f"Non-stepwise-execution does not support max-num-seqs={max_num_seqs}, set it to 1.")
+            self.execute_fn = self.executor.execute_step if self.step_execution else self.executor.execute_request
+            self.vae_disaggregation_enabled = self.executor.vae_disaggregation_enabled is True
             group_count = getattr(od_config, "dit_group_count", 1)
             if group_count > 1:
                 if not self.vae_disaggregation_enabled or not hasattr(self.executor, "execute_group_step"):
@@ -132,17 +134,21 @@ class DiffusionEngine:
             self._dummy_run()
             for group_id in range(1, group_count):
                 self._dummy_run(group_id)
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
-            self.close()
-            raise e
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                logger.exception("Failed to close diffusion engine during initialization")
+            raise
 
     async def _check_and_start_background_loop(self):
         if self._loop_started:
             return
 
-        async with self._init_lock:
-            # double check, in case of lock queue issue
+        # No await while starting threads. Serialize startup with synchronous close().
+        with self._close_lock:
+            if self._closing:
+                raise RuntimeError("Diffusion engine is shutting down.")
             if self._loop_started:
                 return
 
@@ -158,11 +164,14 @@ class DiffusionEngine:
             self.worker_thread = threading.Thread(
                 target=self._busy_loop,
                 name="DiffusionEngineWorker",
+                daemon=True,
             )
             self.worker_thread.start()
             if getattr(self, "_dit_router", None) is not None:
                 for group_id in range(1, self._dit_router.group_count):
-                    thread = threading.Thread(target=self._busy_loop, args=(group_id,), name=f"DiffusionDiT-{group_id}")
+                    thread = threading.Thread(
+                        target=self._busy_loop, args=(group_id,), name=f"DiffusionDiT-{group_id}", daemon=True
+                    )
                     self._extra_worker_threads.append(thread)
                     thread.start()
             self._loop_started = True
@@ -446,6 +455,8 @@ class DiffusionEngine:
                 )
 
             with self._cv:
+                if self.stop_event.is_set():
+                    break
                 self._process_aborts_queue()
                 finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
                 if router is not None:
@@ -469,6 +480,8 @@ class DiffusionEngine:
             try:
                 result = self.executor.get_vae_result(timeout=1.0)
             except queue.Empty:
+                if self._collector_stop.is_set():
+                    return
                 continue
             except Exception as exc:
                 if self.stop_event.is_set():
@@ -487,7 +500,8 @@ class DiffusionEngine:
                 return
 
             with self._cv:
-                self._complete_vae_result(result)
+                if not self.stop_event.is_set():
+                    self._complete_vae_result(result)
 
     def _complete_vae_result(self, vae_result: VAEDecodeResult) -> None:
         sched_req_id = vae_result.req_id
@@ -580,8 +594,10 @@ class DiffusionEngine:
         return DiffusionEngine(config, scheduler=scheduler)
 
     def add_request(self, request: OmniDiffusionRequest) -> str:
-        fut = self.main_loop.create_future()
         with self._cv:
+            if getattr(self, "_closing", False):
+                raise RuntimeError("Diffusion engine is shutting down.")
+            fut = self.main_loop.create_future()
             sched_req_id = self.scheduler.add_request(request)
             self._out_queue[sched_req_id] = fut
             self._cv.notify_all()
@@ -610,6 +626,8 @@ class DiffusionEngine:
 
     def add_req_and_wait_for_response(self, request: OmniDiffusionRequest, group_id: int = 0) -> DiffusionOutput:
         with self._rpc_lock:
+            if getattr(self, "_closing", False):
+                raise RuntimeError("Diffusion engine is shutting down.")
             target_sched_req_id = self.scheduler.add_request(request)
 
             # keep scheduling and executing until the target request is finished
@@ -796,31 +814,45 @@ class DiffusionEngine:
                 self._rpc_lock.release()
 
     def close(self) -> None:
-        if hasattr(self, "stop_event") and self.stop_event is not None:
-            with self._cv:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closing = True
+            if self.stop_event is not None:
                 self.stop_event.set()
-                self._cv.notify_all()
-        threads = [getattr(self, "worker_thread", None), *getattr(self, "_extra_worker_threads", [])]
-        for thread in threads:
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=10)
-                if thread.is_alive():
-                    logger.warning("Worker thread %s did not terminate within 10s.", thread.name)
-        self._loop_started = False
-        try:
-            if hasattr(self, "executor"):
+                # A control RPC may own the condition while waiting for a dead worker.
+                if self._cv.acquire(blocking=False):
+                    try:
+                        self._cv.notify_all()
+                    finally:
+                        self._cv.release()
+            self._loop_started = False
+            threads = [
+                getattr(self, "worker_thread", None),
+                *self._extra_worker_threads,
+                self.vae_result_collector_thread,
+            ]
+            try:
+                # Interrupt outstanding RPCs before joining scheduler threads.
+                # The collector remains available to drain the VAE sentinel.
                 self.executor.shutdown()
-        finally:
-            vae_collector = getattr(self, "vae_result_collector_thread", None)
-            if vae_collector is not None and vae_collector.is_alive():
-                vae_collector.join(timeout=10)
-                if vae_collector.is_alive():
-                    logger.warning("VAE result collector did not terminate within 10s.")
-            if hasattr(self, "_pending_vae_results"):
-                self._pending_vae_results.clear()
-            self._vae_terminal_error = None
-            if hasattr(self, "scheduler"):
-                self.scheduler.close()
+            finally:
+                self._collector_stop.set()
+                deadline = time.monotonic() + 7
+                for thread in threads:
+                    if thread and thread is not threading.current_thread() and thread.is_alive():
+                        thread.join(max(0, deadline - time.monotonic()))
+                        if thread.is_alive():
+                            logger.error("Diffusion thread %s did not exit", thread.name)
+                try:
+                    if self.main_loop is not None and not self.main_loop.is_closed():
+                        for future in list(self._out_queue.values()):
+                            if not future.done():
+                                self.main_loop.call_soon_threadsafe(future.cancel)
+                finally:
+                    self._pending_vae_results.clear()
+                    self.scheduler.close()
+            self._closed = True
 
     def abort(self, request_id: str | Iterable[str]) -> None:
         request_ids = [request_id] if isinstance(request_id, str) else list(request_id)

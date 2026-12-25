@@ -31,6 +31,7 @@ from .benchmark import trial, validate, workload
 from .benchmark_vae_batch import micro_options, validate_micro
 from .common import jsonl, load, save, timestamp, write_rows
 from .config import build_config, deployment_arguments, normalize_layout
+from .lifecycle import managed_session, verify_previous_sessions
 from .memory import Monitor, summarize_memory
 from .summarize_results import summarize
 from .traces import events, measured_traces, validate_models
@@ -216,6 +217,13 @@ def metadata(a, spec, directory):
                 "entrypoints/openai/api_server.py",
                 "diffusion/diffusion_engine.py",
                 "diffusion/executor/multiproc_executor.py",
+                "diffusion/process_lifecycle.py",
+                "diffusion/inline_stage_diffusion_client.py",
+                "diffusion/stage_diffusion_client.py",
+                "diffusion/stage_diffusion_proc.py",
+                "engine/async_omni_engine.py",
+                "engine/orchestrator.py",
+                "engine/stage_init_utils.py",
             )
         ),
     ]
@@ -247,29 +255,6 @@ def metadata(a, spec, directory):
     return runtime
 
 
-def stop_server(proc):
-    # The launcher execs vllm. Give its shutdown handler a chance to drain IPC
-    # before signalling only the process group we created.
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            pass
-    for sig, timeout in ((signal.SIGTERM, 15), (signal.SIGKILL, 10)):
-        try:
-            os.killpg(proc.pid, sig)
-            until = time.monotonic() + timeout
-            while time.monotonic() < until:
-                proc.poll()
-                os.killpg(proc.pid, 0)
-                time.sleep(0.25)
-        except ProcessLookupError:
-            proc.wait()
-            return
-    raise RuntimeError(f"server process group {proc.pid} still exists, stopping the experiment")
-
-
 @contextmanager
 def serve(a, deployment, directory, env):
     directory.mkdir()
@@ -279,10 +264,9 @@ def serve(a, deployment, directory, env):
     endpoint = f"http://127.0.0.1:{a.port}"
     env = dict(env, MODEL=a.model, HOST="127.0.0.1", PORT=str(a.port), DIT_VAE_METRICS_DIR=str(directory))
     with (directory / "server.log").open("wb") as file:
-        proc = subprocess.Popen(
-            deployment["command"], env=env, stdout=file, stderr=subprocess.STDOUT, start_new_session=True
-        )
-        try:
+        with managed_session(
+            directory, deployment["command"], env, file, deployment["roles"], monitor=not a.no_memory
+        ) as proc:
             until = time.monotonic() + a.ready_timeout
             with httpx.Client(timeout=5, trust_env=False) as client:
                 while True:
@@ -299,9 +283,6 @@ def serve(a, deployment, directory, env):
             models = validate_models(events(directory), deployment["roles"], a.quantization, a.dtype)
             save(directory / "workers.json", models)
             yield endpoint
-        finally:
-            stop_server(proc)
-            (directory / "after-stop.log").write_text(capture("npu-smi", "info"), encoding="utf-8")
 
 
 def next_attempt(base, identity):
@@ -389,6 +370,8 @@ def run_trial(a, d, ctx, path, identity, directory, url):
 
 
 def execute(a, spec, session):
+    if a.resume:
+        verify_previous_sessions(a.output_dir)
     runtime = metadata(a, spec, session)
     env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=a.devices, VLLM_WORKER_MULTIPROC_METHOD="spawn")
     env.pop("DIT_VAE_METRICS_DIR", None)
@@ -452,8 +435,13 @@ def execute(a, spec, session):
             log = session / "micro.log"
             status = "failed"
             try:
+                micro_dir = session / "vae-microbenchmark"
+                micro_dir.mkdir()
+                roles = {int(a.devices.split(",")[a.device]): "vae"}
                 with log.open("wb") as file:
-                    subprocess.run(command, env=env, stdout=file, stderr=subprocess.STDOUT, check=True)
+                    with managed_session(micro_dir, command, env, file, roles, monitor=False) as proc:
+                        if proc.wait():
+                            raise subprocess.CalledProcessError(proc.returncode, command)
                 status = "ok"
             finally:
                 if path.exists():

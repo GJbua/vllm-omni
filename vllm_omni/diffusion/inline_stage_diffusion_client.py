@@ -352,19 +352,15 @@ class InlineStageDiffusionClient:
         self._engine.executor.check_health()
 
     def shutdown(self) -> None:
+        if self._shutting_down:
+            return
         self._shutting_down = True
-
-        # Cancel all pending tasks
-        for task in self._tasks.values():
-            task.cancel()
-
         try:
-            # Cancel queued futures and wait for the running one to complete deterministically
-            self._executor.shutdown(wait=True, cancel_futures=True)
-        except Exception:
-            pass
-
-        try:
-            self._engine.close()
-        except Exception:
-            pass
+            for task in list(self._tasks.values()):
+                task.cancel()
+        finally:
+            # Running control RPCs may need executor shutdown to unblock.
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            finally:
+                self._engine.close()

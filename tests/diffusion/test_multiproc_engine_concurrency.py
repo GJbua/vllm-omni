@@ -691,6 +691,7 @@ class TestMultiprocExecutorWorkerMonitor:
         executor._broadcast_mq = None
         executor._result_mq = None
         executor.resources = None
+        executor._shutdown_lock = threading.RLock()
         # Use a no-op so shutdown() doesn't crash on None resources.
         executor._finalizer = lambda: None
 
@@ -718,6 +719,7 @@ class TestMultiprocExecutorWorkerMonitor:
         executor._broadcast_mq = None
         executor._result_mq = None
         executor.resources = None
+        executor._shutdown_lock = threading.RLock()
         executor._finalizer = lambda: None
 
         proc = _make_short_lived_process()

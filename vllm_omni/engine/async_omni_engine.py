@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _STARTUP_POLL_INTERVAL_S = 1.0
+_ORCHESTRATOR_SHUTDOWN_TIMEOUT_S = 40  # Includes staged diffusion child escalation and verification.
 
 
 # ============================================================================
@@ -203,7 +204,7 @@ def _weak_shutdown_async_omni_engine(
 
     try:
         if orchestrator_thread is not None and orchestrator_thread.is_alive():
-            orchestrator_thread.join(timeout=10)
+            orchestrator_thread.join(timeout=_ORCHESTRATOR_SHUTDOWN_TIMEOUT_S)
     except Exception:
         pass
 
@@ -409,6 +410,7 @@ class AsyncOmniEngine:
     @staticmethod
     def _shutdown_initialized_clients(clients: Sequence[Any]) -> None:
         """Best-effort shutdown for attached clients after init failure."""
+        StageDiffusionClient.reap_replicas(clients)
 
         for client in reversed(list(clients)):
             if client is None:
@@ -784,6 +786,10 @@ class AsyncOmniEngine:
                 with stage_launch_lock:
                     previous_visible_devices = os.environ.get(device_control_env)
                     try:
+                        # Submitted replica futures may already be running but
+                        # waiting here for the process-wide device mask lock.
+                        if getattr(self, "_shutdown_called", False) or getattr(self, "_diffusion_init_failed", False):
+                            raise concurrent.futures.CancelledError()
                         setup_stage_devices(plan.metadata.stage_id, plan.metadata.runtime_cfg)
                         omni_conn_cfg, omni_from, omni_to = plan.omni_kv_connector
                         if omni_conn_cfg:
@@ -838,6 +844,9 @@ class AsyncOmniEngine:
                                 batch_size=self.diffusion_batch_size,
                                 use_inline=self.num_stages == 1 and plan.num_replicas == 1,
                             )
+                    except BaseException:
+                        self._diffusion_init_failed = True
+                        raise
                     finally:
                         if previous_visible_devices is None:
                             current_omni_platform.unset_device_control_env_var()
@@ -852,8 +861,10 @@ class AsyncOmniEngine:
                 getattr(getattr(plan.stage_cfg, "runtime", None), "devices", "default"),
             )
             return client
-        except Exception:
-            if proc is not None:
+        except BaseException:
+            if client is not None:
+                client.shutdown()
+            elif proc is not None:
                 terminate_alive_proc(proc)
             raise
         finally:
@@ -885,39 +896,40 @@ class AsyncOmniEngine:
         }
         total_replicas = sum(len(plan.replicas) for plan in stage_plans)
         future_to_replica: dict[concurrent.futures.Future[Any], tuple[int, int]] = {}
-        primary_exc: Exception | None = None
-
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, total_replicas),
-            thread_name_prefix="stage-init",
-        ) as init_executor:
-            for plan in stage_plans:
-                for replica in plan.replicas:
-                    future = init_executor.submit(
-                        self._initialize_replica,
-                        replica,
-                        stage_init_timeout,
-                        stage_launch_lock,
-                    )
-                    future_to_replica[future] = (plan.stage_idx, replica.replica_id)
-
-            for future in concurrent.futures.as_completed(future_to_replica):
-                stage_idx, replica_id = future_to_replica[future]
+        self._diffusion_init_failed = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, total_replicas), thread_name_prefix="stage-init"
+            ) as init_executor:
                 try:
-                    initialized_clients_by_stage[stage_idx][replica_id] = future.result()
-                except concurrent.futures.CancelledError:
-                    continue
-                except Exception as exc:
-                    if primary_exc is None:
-                        primary_exc = exc
-                        for other_future in future_to_replica:
-                            if other_future is future:
-                                continue
-                            other_future.cancel()
+                    for plan in stage_plans:
+                        for replica in plan.replicas:
+                            future = init_executor.submit(
+                                self._initialize_replica, replica, stage_init_timeout, stage_launch_lock
+                            )
+                            future_to_replica[future] = (plan.stage_idx, replica.replica_id)
 
-        if primary_exc is not None:
-            setattr(primary_exc, "_initialized_clients_by_stage", initialized_clients_by_stage)
-            raise primary_exc
+                    for future in concurrent.futures.as_completed(future_to_replica):
+                        stage_idx, replica_id = future_to_replica[future]
+                        try:
+                            initialized_clients_by_stage[stage_idx][replica_id] = future.result()
+                        except concurrent.futures.CancelledError:
+                            continue
+                    if getattr(self, "_shutdown_called", False):
+                        raise RuntimeError("Engine stopped during stage initialization")
+                except BaseException:
+                    self._diffusion_init_failed = True
+                    for future in future_to_replica:
+                        future.cancel()
+                    raise
+        except BaseException as exc:
+            # The pool has joined. Include successes arriving after a failure,
+            # even if submission/as_completed itself was interrupted.
+            for future, (stage_idx, replica_id) in future_to_replica.items():
+                if not future.cancelled() and future.exception() is None:
+                    initialized_clients_by_stage[stage_idx][replica_id] = future.result()
+            setattr(exc, "_initialized_clients_by_stage", initialized_clients_by_stage)
+            raise
 
         return initialized_clients_by_stage
 
@@ -1009,7 +1021,7 @@ class AsyncOmniEngine:
                 assert stage0_vllm_config is not None
                 input_processor = build_stage0_input_processor(stage0_vllm_config)
             stage_pools = self._assemble_stage_pools(stage_plans, initialized_clients_by_stage)
-        except Exception as exc:
+        except BaseException as exc:
             initialized_clients_by_stage = getattr(
                 exc,
                 "_initialized_clients_by_stage",
@@ -1915,7 +1927,7 @@ class AsyncOmniEngine:
         except Exception:
             pass
         if self.is_alive():
-            self.orchestrator_thread.join(timeout=10)
+            self.orchestrator_thread.join(timeout=_ORCHESTRATOR_SHUTDOWN_TIMEOUT_S)
             if self.orchestrator_thread.is_alive():
                 logger.warning("[AsyncOmniEngine] Orchestrator thread did not exit in time")
 

@@ -21,10 +21,10 @@ from PIL import Image
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_open_zmq_ipc_path, zmq_socket_ctx
 from vllm.utils.system_utils import get_mp_context
-from vllm.v1.utils import shutdown
 
 from vllm_omni.diffusion.data import DiffusionRequestAbortedError
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.process_lifecycle import reap_processes
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
@@ -455,7 +455,7 @@ class StageDiffusionProc:
             # fatal failure promptly (mirrors EngineCoreProc._send_engine_dead).
             try:
                 response_socket.setsockopt(zmq.LINGER, 4000)
-                await response_socket.send(StageDiffusionProc.DIFFUSION_PROC_DEAD)
+                await response_socket.send(StageDiffusionProc.DIFFUSION_PROC_DEAD, flags=zmq.NOBLOCK)
             except Exception:
                 logger.warning("Failed to send DIFFUSION_PROC_DEAD sentinel to client.")
             raise
@@ -466,9 +466,7 @@ class StageDiffusionProc:
             if tasks:
                 await asyncio.gather(*tasks.values(), return_exceptions=True)
 
-            request_socket.close()
-            response_socket.close()
-            ctx.term()
+            ctx.destroy(linger=0)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -523,11 +521,13 @@ class StageDiffusionProc:
 
             # Send READY via handshake socket
             handshake_ctx = zmq.Context()
-            handshake_socket = handshake_ctx.socket(zmq.DEALER)
-            handshake_socket.connect(handshake_address)
-            handshake_socket.send(msgspec.msgpack.encode({"status": "READY"}))
-            handshake_socket.close()
-            handshake_ctx.term()
+            try:
+                handshake_socket = handshake_ctx.socket(zmq.DEALER)
+                handshake_socket.connect(handshake_address)
+                handshake_socket.send(msgspec.msgpack.encode({"status": "READY"}))
+            finally:
+                # A dead launcher will never receive READY.
+                handshake_ctx.destroy(linger=2000)
 
             # Run async event loop
             asyncio.run(proc.run_loop(request_address, response_address))
@@ -572,16 +572,20 @@ def spawn_diffusion_proc(
             "response_address": response_address,
         },
     )
-    proc.start()
-    # Wait for the process to become alive before returning.
-    deadline = time.monotonic() + 10
-    while not proc.is_alive():
-        if proc.exitcode is not None:
-            raise RuntimeError(f"StageDiffusionProc failed to start (exit code {proc.exitcode})")
-        if time.monotonic() > deadline:
-            raise TimeoutError("StageDiffusionProc did not become alive within 10s")
-        time.sleep(0.01)
-    return proc, handshake_address, request_address, response_address
+    try:
+        proc.start()
+        # Wait for the process to become alive before returning.
+        deadline = time.monotonic() + 10
+        while not proc.is_alive():
+            if proc.exitcode is not None:
+                raise RuntimeError(f"StageDiffusionProc failed to start (exit code {proc.exitcode})")
+            if time.monotonic() > deadline:
+                raise TimeoutError("StageDiffusionProc did not become alive within 10s")
+            time.sleep(0.01)
+        return proc, handshake_address, request_address, response_address
+    except BaseException:
+        reap_processes([proc], grace=0, terminate_timeout=22)
+        raise
 
 
 def complete_diffusion_handshake(
@@ -595,8 +599,8 @@ def complete_diffusion_handshake(
     """
     try:
         _perform_diffusion_handshake(proc, handshake_address, handshake_timeout)
-    except Exception:
-        shutdown([proc])
+    except BaseException:
+        reap_processes([proc], grace=0, terminate_timeout=22)
         raise
 
 

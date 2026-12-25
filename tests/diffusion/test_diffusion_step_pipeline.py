@@ -656,22 +656,27 @@ class TestExecutor:
 
         assert output is expected
 
-    def test_shutdown_stops_vae_before_dit_workers(self, mocker: MockerFixture):
+    def test_shutdown_signals_every_group_before_waiting(self, mocker: MockerFixture):
         events = []
         vae = mocker.Mock()
-        vae.is_alive.side_effect = [True, False, False]
+        vae.is_alive.return_value = False
         vae.join.side_effect = lambda _: events.append("vae_stopped")
         broadcast = mocker.Mock()
         broadcast.enqueue.side_effect = lambda *args, **kwargs: events.append("dit_shutdown")
+        wake = mocker.Mock()
         resources = BackgroundResources(
             broadcast_mq=broadcast,
+            wake_events=[wake],
             num_workers=1,
             processes=[vae],
             vae_task_queue=mocker.Mock(),
             vae_process=vae,
         )
         resources()
-        assert events == ["vae_stopped", "dit_shutdown"]
+        resources()
+        wake.set.assert_not_called()
+        assert events == ["dit_shutdown", "vae_stopped"]
+        resources.vae_task_queue.put_nowait.assert_called_once_with(None)
         resources.vae_task_queue.cancel_join_thread.assert_called_once_with()
         resources.vae_task_queue.join_thread.assert_not_called()
 

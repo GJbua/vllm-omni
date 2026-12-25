@@ -17,7 +17,8 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.ipc import pack_diffusion_output_shm
-from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model
+from vllm_omni.diffusion.process_lifecycle import close_queue
+from vllm_omni.diffusion.worker.dit_vae_metrics import record_event, record_model, record_startup
 from vllm_omni.diffusion.worker.vae_ipc import VAEDecodeTask
 from vllm_omni.platforms import current_omni_platform
 
@@ -52,7 +53,13 @@ class VAEWorkerProc:
         self.result_queue = result_queue
         self._batch_id = 0
         self.device = self._init_device()
-        self.vae = self._load_vae()
+        record_startup("before_load", self.device, "vae")
+        try:
+            self.vae = self._load_vae()
+        except BaseException:
+            record_startup("load_failed", self.device, "vae")
+            raise
+        record_startup("loaded", self.device, "vae")
         self.vae_scale_factor = 2 ** len(self.vae.temperal_downsample)
         record_model(self.device, self.vae)
 
@@ -327,23 +334,30 @@ class VAEWorkerProc:
                 )
                 profiler.start()
             ready_writer.send({"status": "ready"})
+            ready_writer.close()
             worker.busy_loop()
         except Exception as exc:
             logger.exception("VAE worker initialization or loop failed")
-            try:
-                ready_writer.send({"status": "error", "error": str(exc)})
-            except (BrokenPipeError, EOFError, OSError):
-                pass
+            if not ready_writer.closed:
+                try:
+                    ready_writer.send({"status": "error", "error": str(exc)})
+                except OSError:
+                    pass
+            raise
         finally:
             ready_writer.close()
-            # Wake a blocking engine-side collector on both normal and
-            # unexpected VAE process exits.
             try:
-                result_queue.put(None)
-            except (OSError, ValueError):
-                pass
+                result_queue.put_nowait(None)
+            except (OSError, ValueError, queue.Full):
+                logger.warning("Cannot send VAE result sentinel", exc_info=True)
+            finally:
+                close_queue(task_queue)
+                close_queue(result_queue, flush=True)
             if profiler is not None:
-                profiler.stop()
+                try:
+                    profiler.stop()
+                except Exception:
+                    logger.exception("Failed to stop VAE profiler")
 
 
 __all__ = ["VAEDecodeResult", "VAEDecodeTask", "VAEWorkerProc"]

@@ -122,6 +122,9 @@ def terminate_alive_proc(proc, timeout=5):
         proc.join(timeout=timeout)
         if proc.is_alive():
             proc.kill()
+            proc.join(timeout=timeout)
+            if proc.is_alive():
+                raise RuntimeError(f"Stage pid={proc.pid} still alive after kill")
 
 
 def patch_generation_config_if_needed(model_config: Any) -> None:
